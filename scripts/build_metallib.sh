@@ -18,6 +18,17 @@ fi
 
 set -e
 
+# A metal binary can exist and still be broken (partial Xcode install,
+# mismatched SDK). Distinguish a broken toolchain — degrade gracefully, the
+# runtime-compile fallback still builds — from a shader error, which must
+# fail the build loudly.
+if ! echo | xcrun -sdk macosx metal -x metal -fsyntax-only - >/dev/null 2>&1; then
+    rm -f "${OUTDIR}/geodesic.metallib"
+    echo "WARNING: 'xcrun metal' exists but cannot compile a trivial shader." \
+         "Skipping metallib; the app will use runtime shader compilation."
+    exit 0
+fi
+
 COMBINED="${OUTDIR}/combined_shader.metal"
 AIR="${OUTDIR}/geodesic.air"
 METALLIB="${OUTDIR}/geodesic.metallib"

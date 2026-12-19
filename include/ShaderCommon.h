@@ -40,6 +40,8 @@ struct CameraData {
 #define LENS_REDSHIFT    2   // diverging colormap of the g-factor at the first disk hit
 #define LENS_CHECKER     3   // procedural lat-long checkerboard sky (lensing map)
 #define LENS_EHT         4   // telescope-beam Gaussian blur + radio colormap
+#define LENS_TIMEDELAY   5   // light-travel-time (Shapiro + geometric) map
+#define LENS_POLARIZATION 6  // linear-polarization wheel (hue = angle, value = I)
 
 // Beaming modes (SystemUniforms::beaming_mode).
 #define BEAM_FULL        0   // g^4 intensity + temperature shift (physical)
@@ -106,17 +108,29 @@ struct SystemUniforms {
     int   disk_model;       // DISK_* above
     int   bh_mode;          // BH_* above
     int   projection;       // PROJ_* above
-    int   _padi1;
+    int   polarization;     // 1 = parallel-transport a polarization 4-vector and
+                            // emit 100%-linearly-polarized thin-disk light
+                            // (synchrotron, toroidal B: E along the projected
+                            // meridional direction at emission)
     // Majumdar-Papapetrou binary (code units, rs = 2M_total).
     float mp_m1;            // mass of hole 1
     float mp_m2;            // mass of hole 2
     float mp_sep;           // coordinate separation along x
     float mp_glow;          // decorative near-horizon glow
     float refine_tol;       // target relative standard error of the pixel mean
-    float _padf2[3];
+    // Relativistic observer motion: the camera's velocity relative to the
+    // local ZAMO, as LOCAL-FRAME components (v/c) along the ZAMO tetrad's
+    // spatial legs. Everything observer-motion implies — aberration of the
+    // launch directions, the Doppler/searchlight factor — is a CAMERA-PLANE
+    // operation (local flatness) and is applied there; see RENDERING_INVARIANTS.
+    float cam_beta_r;       // v/c along r̂ (negative = infall)
+    float cam_beta_th;      // v/c along θ̂
+    float cam_beta_phi;     // v/c along φ̂ (positive = prograde)
     int   accum_mode;       // ACCUM_* above
     int   solver_mode;      // 0 = RK4 integration, 1 = closed-form (thin disk)
-    int   _padi2[2];
+    int   debug_fate;       // 1 = raytrace writes fate/NaN diagnostic encoding
+    int   cam_moving;       // 0 = static ZAMO camera (bit-exact legacy path),
+                            // 1 = boosted observer (cam_beta_* active)
 };
 
 struct ObjectsUniform {

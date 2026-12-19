@@ -92,8 +92,24 @@ struct SimSettings {
   float torusTemp      = 6500.0f;
   float torusDensity   = 1.0f;
   bool enEDR           = true;
+  bool polarization    = false;    // transport polarization (BH_POL / LENS_POLARIZATION)
   int  lensMode        = LENS_STANDARD;
   int  beamingMode     = BEAM_FULL;
+  float obsBeta        = 0.0f;     // observer speed |v|/c relative to the local ZAMO
+  int  obsMode         = 0;        // OBS_* below: 0 static, 1 circular orbit,
+                                   // 2 radial infall, 3 radial outflow
+  int  camPath         = 0;        // 0 free (user control), 1 orbit,
+                                   // 2 dolly-in, 3 plunge
+  bool camPathPlay     = false;
+  float camPathT       = 0.0f;     // path time (s); PINNED in QA/SEQ runs
+  float pathPeriod     = 24.0f;    // seconds per traversal (UI/env)
+  float orbitPeriodEff = 0.0f;     // auto-derived when OBSMODE=1 rides the
+                                   // orbit path: 2*pi*radius/(beta_orbit*c).
+                                   // 0 = use pathPeriod. Written by the
+                                   // observer-velocity block, consumed by the
+                                   // path block ONE FRAME LATER (the path
+                                   // block runs before camPos exists; the lag
+                                   // is invisible on a smooth quantity).
   bool enStarBodies    = true;
   bool enCharge        = false;
   bool enDisk          = true;
@@ -123,9 +139,37 @@ bool screenshotPending = false;
 bool exrPending = false;
 bool panoPending = false;    // 360 equirectangular panorama
 bool stillPending = false;   // high-resolution reference still
+// Sequential animation export (BH_SEQ=N): one still-pipeline frame
+// (BH_SEQ_SPP samples) exported per loop iteration as seq_%04d.exr, with the
+// camera path advanced by the pinned 1/60 s cadence between frames.
+// Deterministic by construction: the clock is pinned (same rule as QA), the
+// camera paths are pure functions of path time, Halton jitter is
+// index-based, and filenames carry the BH_STAMP stem instead of the pid.
+// Mutually exclusive with BH_QA (BH_SEQ wins and clears qaMode).
+int  seqFrames   = 0;        // 0 = off; N = export N frames then exit
+int  seqSpp      = 16;       // still-pipeline samples per exported frame
+int  seqW        = 1920;     // export resolution (BH_SEQ_W)
+int  seqH        = 1080;
+int  seqExported = 0;
+// Camera-path pose capture: the start sphericals are frozen at the play
+// transition so (path, period, start pose, t) is a pure function.
+bool  pathCaptured = false;
+float pathAz0 = 0.0f, pathR0 = 0.0f;
+// writeEXR filename override for deterministic (non-pid) names.
+const char* exrNameOverride = nullptr;
 // QA harness: BH_QA=1 captures a screenshot at frame 90 and exits at frame 100.
 // BH_ELEV / BH_AZIM / BH_SPIN / BH_CHARGE / BH_LENS override initial state.
 bool qaMode = false;
+// BH_HEADLESS=1: never present to the window server (render offscreen into
+// offTex). Makes QA/regression captures work with the display asleep or
+// locked — and removes any dependence of the frame loop on compositing.
+bool headless = false;
+// Benchmark harness: BH_BENCH=1 runs 150 frames, serializing each command
+// buffer (waitUntilCompleted) and reporting per-frame GPU execution time —
+// the honest cost of the physics, independent of display vsync. The first 30
+// frames are warmup (PSO creation, allocator growth, auto-exposure settle).
+bool benchMode = false;
+std::vector<double> benchMs;
 
 #include "Camera.h"
 Camera camera((float)(SagA_rs * 20.0));
@@ -198,7 +242,12 @@ static std::vector<FanRay> compute_geodesic_fan(float spin, float charge) {
     double omega_z = -gtphi / gphph;
     double alpha = std::sqrt(std::max(gtt_neg + gtphi * gtphi / gphph, 1e-12));
     double sgp = std::sqrt(gphph);
-    double E_inv = 1.0 / (alpha + omega_z * sgp * n_ph);
+    // Past-directed (E = -1) setup, mirroring the shader's zamo_init exactly:
+    // the (alpha - omega...) denominator. The future-directed (alpha + ...)
+    // form is the time-reversed photon — in Kerr it mirrors every
+    // frame-dragging asymmetry and pairs the shadow's flattened side with the
+    // wrong Doppler side (RENDERING_INVARIANTS.md, invariant 1).
+    double E_inv = 1.0 / std::max(alpha - omega_z * sgp * n_ph, 1e-12);
     double L = sgp * n_ph * E_inv;
     double pr = std::sqrt(Sigma / std::max(Delta, 1e-9)) * n_r * E_inv;
 
@@ -210,14 +259,19 @@ static std::vector<FanRay> compute_geodesic_fan(float spin, float charge) {
       auto rhs = [&](double rr, double pp, double prr, double* d) {
         double D = rr * rr - rr + a * a + Q2;
         double Dp = 2.0 * rr - 1.0;
-        double P = rr * rr + a * a - a * L;
-        double B = (L - a) * (L - a);
+        // E = -1 past-directed form (matches kerr_rhs in geodesic.metal):
+        //   P  = E(r² + a²) − aL          = −(r² + a²) − aL
+        //   B  = (L − aE)² + Q_C          = (L + a)²
+        //   R' = 4rPE − Δ'B               = −4rP − Δ'B
+        //   dφ = [aE(r − Q²) − a²L]/Δ + L/sin²θ
+        double P = -(rr * rr + a * a) - a * L;
+        double B = (L + a) * (L + a);
         double R = P * P - D * B;
-        double Rp = 4.0 * rr * P - Dp * B;
+        double Rp = -4.0 * rr * P - Dp * B;
         double RoDp = (Rp * D - R * Dp) / std::max(D * D, 1e-12);
         double inv = 1.0 / (rr * rr);
         d[0] = D * prr * inv;
-        d[1] = ((a * (rr - Q2) - a * a * L) / std::max(D, 1e-9) + L) * inv;
+        d[1] = ((-a * (rr - Q2) - a * a * L) / std::max(D, 1e-9) + L) * inv;
         d[2] = (RoDp - Dp * prr * prr) * 0.5 * inv;
         (void)pp;
       };
@@ -396,8 +450,20 @@ static void writeEXR(id<MTLBuffer> buf, int w, int h, NSUInteger bpr, int sample
                      int projection) {
   const char *dir = getenv("BH_SHOT_DIR");
   char path[512];
-  snprintf(path, sizeof(path), "%s/bh_ref_%d_%d.exr",
-           dir ? dir : "/tmp", (int)getpid(), frameCount);
+  if (exrNameOverride) {
+    // Sequential export (and any future deterministic caller): the filename
+    // is the caller's stem — no pid, so two runs land on the same names and
+    // a regression harness can diff them directly.
+    snprintf(path, sizeof(path), "%s/%s", dir ? dir : "/tmp", exrNameOverride);
+  } else if (getenv("BH_STAMP")) {
+    // Deterministic QA naming: BH_STAMP replaces the pid so a regression
+    // harness can address captures by scene key.
+    snprintf(path, sizeof(path), "%s/bh_%s_%d.exr",
+             dir ? dir : "/tmp", getenv("BH_STAMP"), frameCount);
+  } else {
+    snprintf(path, sizeof(path), "%s/bh_ref_%d_%d.exr",
+             dir ? dir : "/tmp", (int)getpid(), frameCount);
+  }
 
   // The readback is tightly packed RGBA16Float (bytesPerRow = w*8), which is
   // exactly what the writer's memcpy path expects.
@@ -531,6 +597,12 @@ public:
   GLFWwindow* winRef;
   dispatch_semaphore_t frameSemaphore;
 
+  // Headless offscreen target (BH_HEADLESS=1): replaces drawable.texture for
+  // the post pass, the grid/UI render pass, and the capture blit, so
+  // unattended runs (QA sweeps, regression harness, CI) never block in
+  // nextDrawable when the display is asleep, locked, or absent.
+  id<MTLTexture> offTex;
+
   // Temporal accumulation state: N frames accumulated since the scene state
   // last changed. Static camera + jittered rays -> progressive supersampling.
   int accumN = 0;
@@ -551,6 +623,12 @@ public:
 
     NSWindow *nswin = glfwGetCocoaWindow(window);
     glfwGetFramebufferSize(window, &drawableW, &drawableH);
+    if (headless) {
+      // Pin the render size regardless of the display's current scale factor
+      // (1x asleep vs 2x awake flips the framebuffer between 1200x800 and
+      // 2400x1600, which would make captures non-reproducible).
+      drawableW = 1200; drawableH = 800;
+    }
 
     NSView *view = [nswin contentView];
     metalLayer = [CAMetalLayer layer];
@@ -574,7 +652,9 @@ public:
     id<MTLLibrary> lib = nil;
 
     NSString *metallibPath = [execDir stringByAppendingPathComponent:@"geodesic.metallib"];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:metallibPath]) {
+    // The metallib is built without probe telemetry, so probes need the source.
+    if (!getenv("BH_FATE_DEBUG") &&
+        [[NSFileManager defaultManager] fileExistsAtPath:metallibPath]) {
       lib = [device newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
       if (lib) std::cout << "Loaded precompiled geodesic.metallib" << std::endl;
     }
@@ -608,6 +688,10 @@ public:
 #pragma clang diagnostic pop
       }
       compileOpts.languageVersion = MTLLanguageVersion3_0;
+      // Probe snapshots are loop-carried shader state that slows every ray, so
+      // they are compiled in only when BH_FATE_DEBUG is set.
+      compileOpts.preprocessorMacros =
+          @{@"BH_TELEMETRY": getenv("BH_FATE_DEBUG") ? @"1" : @"0"};
       lib = [device newLibraryWithSource:fullSrc options:compileOpts error:&err];
       if (!lib) { std::cerr << "Metal Library Error: " << err.localizedDescription.UTF8String << std::endl; exit(1); }
       std::cout << "Using runtime shader compilation (development mode)" << std::endl;
@@ -698,6 +782,18 @@ public:
     accumTex[0] = [device newTextureWithDescriptor:itd];
     accumTex[1] = [device newTextureWithDescriptor:itd];
 
+    if (headless) {
+      // Render-target capable: the post compute writes it, the grid/UI render
+      // pass colors into it, and the capture blit reads it.
+      MTLTextureDescriptor *otd = [MTLTextureDescriptor
+          texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                      width:drawableW height:drawableH mipmapped:NO];
+      otd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead
+                | MTLTextureUsageRenderTarget;
+      otd.storageMode = MTLStorageModePrivate;
+      offTex = [device newTextureWithDescriptor:otd];
+    }
+
     int bloomW = std::max(1, drawableW / 2);
     int bloomH = std::max(1, drawableH / 2);
     MTLTextureDescriptor *btd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:bloomW height:bloomH mipmapped:NO];
@@ -723,6 +819,8 @@ public:
       float spin, charge, density, r_out, temp, jets, nebula, scint, boost;
       float t_r0, t_h, t_l0, t_alpha, t_absorb, t_temp, t_dens, edr;
       float mp1, mp2, msep, mglow;
+      float obs_beta;
+      int obs_mode;
       int lens, beaming, stars, disk, gravity, dmodel, bmode, proj;
       int w, h;
     } s;
@@ -745,6 +843,8 @@ public:
     s.mp1 = g_sim.mpM1; s.mp2 = g_sim.mpM2;
     s.msep = g_sim.mpSep; s.mglow = g_sim.mpGlow;
     s.lens = g_sim.lensMode; s.beaming = g_sim.beamingMode;
+    s.obs_beta = g_sim.obsMode ? g_sim.obsBeta : 0.0f;   // observer motion resets accumulation
+    s.obs_mode = g_sim.obsMode;
     s.stars = g_sim.enStarBodies ? 1 : 0; s.disk = g_sim.enDisk ? 1 : 0;
     // N-body star motion is deliberately NOT hashed: the stars crawl a few
     // pixels per minute, and resetting the accumulator every frame for them
@@ -760,19 +860,98 @@ public:
 
   void render(int activeObjectCount) {
     dispatch_semaphore_wait(frameSemaphore, DISPATCH_TIME_FOREVER);
+    double benchT0 = benchMode ? glfwGetTime() : 0.0;
 
     int curW, curH;
     glfwGetFramebufferSize(winRef, &curW, &curH);
+    if (headless && (curW != drawableW || curH != drawableH)) {
+      // Headless captures must be deterministic: ignore the window's
+      // framebuffer size (which depends on the display's current scale
+      // factor — asleep vs awake flips it between 1x and 2x) and keep the
+      // size the offscreen pipeline was built with.
+      curW = drawableW; curH = drawableH;
+    }
     if (curW != drawableW || curH != drawableH) {
       resize(curW, curH);
     }
 
     double now = glfwGetTime();
-    deltaTime = std::clamp(float(now - lastFrameTime), 0.0001f, 0.1f);
+    // QA mode pins the animation clock: sys.time feeds the decorative
+    // nebula/scintillation phases (sampleBackground_half), and wall-clock
+    // deltas make every capture depend on GPU load — a heavier mode (e.g.
+    // polarization transport) shifted the phase and re-rolled the aliased
+    // corner pattern of an otherwise bit-identical scene. Deterministic
+    // frames are what makes QA sums, EXR/PPM captures and the A/B neutrality
+    // checks reproducible at all.
+    deltaTime = (qaMode || seqFrames > 0) ? (1.0f / 60.0f)
+                       : std::clamp(float(now - lastFrameTime), 0.0001f, 0.1f);
     lastFrameTime = now;
     simulationTime += deltaTime * g_sim.timeScale;
     currentFrame = (currentFrame + 1) % 3;
     frameCount++;
+
+    // ----- Camera paths: the spherical camera (radius/azimuth/elevation)
+    // driven as a PURE FUNCTION of path time. The start pose is captured at
+    // the play transition, so (path, period, start pose, t) fully
+    // determines every frame — the property the sequential exporter and the
+    // regression harness need. Applied here, AFTER input callbacks, so a
+    // playing path overrides user orbit/zoom (the path owns the camera
+    // while it plays). While paused or in free mode the user has the camera.
+    // Pausing keeps the start pose and path time, so resuming continues from
+    // the same point. Choosing another path starts over from the current pose.
+    static int lastPath = 0;
+    if (g_sim.camPath != lastPath) {
+      lastPath = g_sim.camPath;
+      g_sim.camPathT = 0.0f;
+      pathCaptured = false;
+    }
+    if (g_sim.camPath != 0 && g_sim.camPathPlay) {
+      if (!pathCaptured) {
+        pathAz0 = camera.azimuth;
+        pathR0  = camera.radius;
+        pathCaptured = true;
+      }
+      g_sim.camPathT += deltaTime;
+      // Period selection: with OBSMODE=1 the orbit path rides the PHYSICAL
+      // circular orbit — the period auto-derives from mode 1's beta so the
+      // turntable's tangential speed equals beta_orbit * c. That makes the
+      // animated view EXACTLY the movie a geodesic-riding observer sees:
+      // the aberrated, Doppler-shifted sky and the path's own motion agree
+      // by construction, instead of the shader being told a velocity the
+      // camera does not have (the kinematic default period corresponds to a
+      // superluminal turntable — beta ~ 500 at 20 rs / 24 s — which no
+      // physical camera could ride). Works for BOTH spacetimes: in the MP
+      // binary mode 1 falls back to the user-speed azimuthal drift (see the
+      // observer block), and the period follows it the same way.
+      float T_req = (g_sim.obsMode == 1 && g_sim.orbitPeriodEff > 0.0f)
+                      ? g_sim.orbitPeriodEff : g_sim.pathPeriod;
+      float T = std::max(T_req, 0.1f);
+      // Radial floors in WORLD units: 1.2 rs is outside every Kerr-Newman
+      // horizon (r_h <= 1 rs for the extremality-clamped family), 2 rs is
+      // the standard safe dolly stop.
+      const float rFloor  = 1.15f * (float)SagA_rs;
+      const float rDolly  = 2.0f  * (float)SagA_rs;
+      if (g_sim.camPath == 1) {
+        // Orbit: unbounded azimuth advance (loops cleanly), pose otherwise
+        // frozen. Elevation and radius stay at the captured start values —
+        // this is a turntable around the hole at constant polar angle.
+        camera.azimuth = pathAz0 + glm::two_pi<float>() * (g_sim.camPathT / T);
+      } else if (g_sim.camPath == 2) {
+        // Dolly-in: exponential radius drop (constant perceived approach
+        // speed) from the captured radius to 2 rs over one period.
+        float u = std::clamp(g_sim.camPathT / T, 0.0f, 1.0f);
+        camera.radius = pathR0 * std::pow(rDolly / pathR0, u);
+      } else {
+        // Plunge: smoothstep-eased spiral drop to just outside the horizon
+        // with two full revolutions. The ease keeps the start and end
+        // stationary (zero apparent velocity at both ends).
+        float u = std::clamp(g_sim.camPathT / T, 0.0f, 1.0f);
+        float ease = u * u * (3.0f - 2.0f * u);
+        camera.radius  = pathR0 * std::pow(rFloor / pathR0, ease);
+        camera.azimuth = pathAz0 + 4.0f * glm::pi<float>() * ease;
+      }
+      camera.radius = std::max(camera.radius, rFloor);
+    }
 
     CameraData *cPtr = (CameraData *)camBuffer[currentFrame].contents;
     vec3 camPos = camera.position();
@@ -840,19 +1019,47 @@ public:
     sysPtr->photon_ring_boost = std::clamp(g_sim.photonRingBoost, 0.0f, 4.0f);
     sysPtr->accum_alpha  = accumAlpha;
     sysPtr->accum_mode   = ACCUM_HOST_ALPHA;
+    // Polarization transport runs on the RK4 tracer only: the closed-form
+    // crossing solver has no reference-vector state. Force it off whenever
+    // polarization is active (BH_POL, or the LENS_POLARIZATION lens which
+    // implies it).
+    sysPtr->polarization = (g_sim.polarization || g_sim.lensMode == LENS_POLARIZATION) ? 1 : 0;
     sysPtr->solver_mode  = g_sim.analyticSolver ? 1 : 0;
+    if (sysPtr->polarization) sysPtr->solver_mode = 0;   // closed form can't transport w
+    // Diagnostic mode: raytrace writes fate/NaN encoding instead of the image;
+    // blending is forced to replace so the encoding survives accumulation.
+    static const bool fateDebug = getenv("BH_FATE_DEBUG") != nullptr;
+    if (fateDebug) {
+      // BH_FATE_DEBUG=2/3/4/5/6 select the diagnostic encodings.
+      const char* dfd = getenv("BH_FATE_DEBUG");
+      sysPtr->debug_fate = dfd[0] == '2' ? 2 : dfd[0] == '3' ? 3
+                         : dfd[0] == '4' ? 4 : dfd[0] == '5' ? 5
+                         : dfd[0] == '6' ? 6 : dfd[0] == '7' ? 7
+                         : dfd[0] == '8' ? 8 : dfd[0] == '9' ? 9
+                         : dfd[0] == 'A' ? 10
+                        : dfd[0] == 'B' ? 11 : dfd[0] == 'C' ? 12
+                        : dfd[0] == 'D' ? 13 : dfd[0] == 'E' ? 14
+                        : dfd[0] == 'F' ? 15 : dfd[0] == 'G' ? 16 : 1;
+      sysPtr->accum_mode  = ACCUM_HOST_ALPHA;
+      accumAlpha = 1.0f;
+      sysPtr->accum_alpha = 1.0f;
+      sysPtr->exposure    = 1.0f;   // stable decode transform (ACES only)
+    }
     sysPtr->refine_tol   = 0.02f;
     // Subpixel jitter converges under accumulation; when history is being
     // REPLACED (camera moving), an uncompensated jitter just makes edges crawl
     // — render the unjittered center sample instead.
     bool jitterOn = accumAlpha < 0.999f;
+    if (fateDebug) jitterOn = true;   // diagnose the jittered-sample NaN path
     sysPtr->jitter_x     = jitterOn ? halton((frameCount % 64) + 1, 2) - 0.5f : 0.0f;
     sysPtr->jitter_y     = jitterOn ? halton((frameCount % 64) + 1, 3) - 0.5f : 0.0f;
     // EDR headroom tracks display brightness/ambient, so re-query it live.
     if (frameCount % 30 == 1) {
       NSScreen *scr = [glfwGetCocoaWindow(winRef) screen] ?: [NSScreen mainScreen];
       float hr = (float)scr.maximumExtendedDynamicRangeColorComponentValue;
-      edrHeadroom = std::clamp(hr, 1.0f, 16.0f);
+      // Headroom follows display brightness and is part of stateHash(), so a
+      // live value would restart accumulation mid-capture.
+      edrHeadroom = qaMode ? 1.0f : std::clamp(hr, 1.0f, 16.0f);
     }
     sysPtr->edr_headroom = g_sim.enEDR ? edrHeadroom : 1.0f;
     sysPtr->disk_model   = g_sim.diskModel;
@@ -872,6 +1079,87 @@ public:
     sysPtr->lens_mode    = g_sim.lensMode;
     sysPtr->beaming_mode = g_sim.beamingMode;
     sysPtr->star_bodies  = g_sim.enStarBodies ? 1 : 0;
+
+    // ----- Relativistic observer motion (OBS_* modes). -----
+    // beta is the camera's velocity relative to the LOCAL ZAMO, in ZAMO
+    // tetrad components (v/c). Mode 1 (circular orbit) uses the exact
+    // Kerr-Newman circular-orbit angular velocity — the same closed form the
+    // thin-disk emitter uses — converted to a local ZAMO azimuthal speed:
+    //   beta_phi = (Omega_orbit - omega_zamo) * sqrt(g_phiphi) / alpha.
+    // The static ZAMO frame itself drifts at omega_zamo, so the orbiting
+    // observer's velocity RELATIVE to it is the difference, expressed with
+    // the circumferential radius sqrt(g_phiphi) and de-redshifted by the
+    // lapse. (Exact for equatorial cameras; off-equator it is the natural
+    // azimuthal generalization at the same r.) Modes 2/3 are purely radial
+    // local velocities at the user speed. The Schwarzschild ISCO sanity
+    // value (circular beta = 1/2 at r = 6M) is pinned by the mirror (TEST 34).
+    {
+        float br = 0.0f, bth = 0.0f, bph = 0.0f;
+        float b_user = std::clamp(g_sim.obsBeta, 0.0f, 0.99f);
+        if (g_sim.obsMode == 1 && g_sim.bhMode != BH_MP_BINARY) {
+            // Mode 1 is the exact KN circular-orbit velocity — meaningful only
+            // in the single-hole KN field this metric comes from. The MP binary
+            // is STATIC (g_tphi = 0 everywhere): there is no frame-dragging
+            // rate to subtract and no KN Omega, and "radius" is ambiguous with
+            // two holes. There the orbit mode falls back to azimuthal motion
+            // at the user speed — a camera circling the binary at beta_user is
+            // well-defined in the static chart, and the slider does something
+            // physical instead of silently evaluating a formula that does not
+            // apply (camPos measured from world origin is neither hole's BL
+            // radius, so the KN evaluation below would also be at the wrong
+            // point).
+            float r_rs = glm::length(camPos) / (float)SagA_rs;
+            if (r_rs > sysPtr->r_horizon * 1.02f) {
+                float cth = std::clamp(camPos.y / glm::length(camPos), -1.0f, 1.0f);
+                float sth = std::sqrt(std::max(1.0f - cth * cth, 0.0f));
+                float a_h = 0.5f * spin_c;                 // matches shader: a = 0.5*spin
+                float Q2h = 0.25f * charge_c * charge_c;   // matches shader: (0.5*Q)^2
+                float Sig = r_rs * r_rs + a_h * a_h * cth * cth;
+                float mk  = r_rs - Q2h;
+                float gtt_neg = 1.0f - mk / Sig;
+                float gtphi   = -a_h * mk * sth * sth / Sig;
+                float gphph   = ((r_rs * r_rs + a_h * a_h) * Sig
+                                 + a_h * a_h * mk * sth * sth) * sth * sth / Sig;
+                float omega_z = -gtphi / std::max(gphph, 1e-9f);
+                float alpha_h = std::sqrt(std::max(gtt_neg + gtphi * gtphi
+                                                   / std::max(gphph, 1e-9f), 1e-9f));
+                float s_kn  = std::sqrt(std::max(0.5f * r_rs - Q2h, 0.0f));
+                float Omega = s_kn / (r_rs * r_rs + a_h * s_kn);   // KN circular orbit
+                bph = (Omega - omega_z) * std::sqrt(std::max(gphph, 0.0f)) / std::max(alpha_h, 1e-9f);
+            }
+        } else if (g_sim.obsMode == 2) {
+            br = -b_user;                          // radial infall
+        } else if (g_sim.obsMode == 3) {
+            br = +b_user;                          // radial outflow
+        } else if (g_sim.obsMode == 1) {
+            bph = b_user;                          // MP binary: azimuthal drift at
+        }                                          // the user speed (see note above)
+        // Timelike guard: a computed |beta| ~ 1 is not an observer — fall
+        // back to the static camera rather than rendering a superluminal one.
+        // The threshold sits ABOVE the UI/env clamp (0.99^2 = 0.9801 < 0.999)
+        // so the maximum legal slider value still renders, and only a
+        // genuinely near-luminal computed orbit (mode 1 near the photon
+        // orbit) is rejected.
+        float b2 = br * br + bth * bth + bph * bph;
+        if (b2 > 0.999f) { br = bth = bph = 0.0f; }
+        // Orbit-path coherence (see the path block): when mode 1 rides the
+        // orbit camera path, derive the turntable period from the orbital
+        // beta so the path's tangential speed equals beta * c exactly. The
+        // timelike-guarded beta is used — a rejected near-luminal orbit
+        // leaves orbitPeriodEff at 0 and the user period stands.
+        if (g_sim.obsMode == 1 && g_sim.camPath == 1 && g_sim.camPathPlay
+            && fabsf(bph) > 1e-6f) {
+            float v = fabsf(bph) * (float)c_const;             // m/s
+            g_sim.orbitPeriodEff =
+                glm::two_pi<float>() * glm::length(camPos) / v;
+        } else {
+            g_sim.orbitPeriodEff = 0.0f;
+        }
+        sysPtr->cam_beta_r   = br;
+        sysPtr->cam_beta_th  = bth;
+        sysPtr->cam_beta_phi = bph;
+        sysPtr->cam_moving   = (b2 > 1e-12f) ? 1 : 0;
+    }
 
     // N-body: fixed physics substep, independent of frame rate. DT_MAX is
     // T_inner/64 for the innermost orbit (r = 8e12 m around Sgr A*), so even
@@ -916,10 +1204,19 @@ public:
     gPtr->viewProj = camera.getViewProj(float(drawableW) / float(drawableH));
 
     @autoreleasepool {
-      id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
-      if (!drawable) {
-        dispatch_semaphore_signal(frameSemaphore);
-        return;
+      // Headless runs never touch the window server: the display may be
+      // asleep or locked, and nextDrawable would block forever waiting for a
+      // drawable the compositor will never release. All outputs (captures,
+      // EXR, stills) come from offscreen textures anyway.
+      id<CAMetalDrawable> drawable = nil;
+      id<MTLTexture> outTex = offTex;
+      if (!headless) {
+        drawable = [metalLayer nextDrawable];
+        if (!drawable) {
+          dispatch_semaphore_signal(frameSemaphore);
+          return;
+        }
+        outTex = drawable.texture;
       }
 
       id<MTLCommandBuffer> cmd = [commandQueue commandBuffer];
@@ -948,7 +1245,7 @@ public:
       }
 
       // 2. Geodesic Raytrace (jittered) -> rtTex
-      MTLSize tpg = MTLSizeMake(32, 8, 1);
+      MTLSize tpg = MTLSizeMake(64, 1, 1);
       id<MTLComputeCommandEncoder> ray = [cmd computeCommandEncoder];
       [ray setComputePipelineState:raytracePSO];
       [ray setTexture:rtTex atIndex:0];
@@ -978,7 +1275,8 @@ public:
       }
 
       // 4. Bloom / EHT-beam extraction (half-res) + MPS Gaussian
-      bool wantBlurChain = g_sim.enBloom || g_sim.lensMode == LENS_EHT;
+      bool wantBlurChain = (g_sim.enBloom && g_sim.lensMode != LENS_TIMEDELAY)
+                         || g_sim.lensMode == LENS_EHT;
       if (wantBlurChain) {
         id<MTLComputeCommandEncoder> be = [cmd computeCommandEncoder];
         [be setComputePipelineState:bloomExtractPSO];
@@ -1010,7 +1308,7 @@ public:
       id<MTLComputeCommandEncoder> post = [cmd computeCommandEncoder];
       [post setComputePipelineState:postPSO];
       [post setTexture:accumTex[curAcc] atIndex:0];
-      [post setTexture:drawable.texture atIndex:1];
+      [post setTexture:outTex atIndex:1];
       [post setTexture:bloomBlurTex atIndex:2];
       [post setBuffer:sysUniformBuffer[currentFrame] offset:0 atIndex:0];
       [post dispatchThreads:MTLSizeMake(drawableW, drawableH, 1) threadsPerThreadgroup:tpg];
@@ -1020,7 +1318,7 @@ public:
 
       // 7. Grid render pass + overlays + ImGui
       MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-      rpd.colorAttachments[0].texture = drawable.texture;
+      rpd.colorAttachments[0].texture = outTex;
       rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
       rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
       rpd.depthAttachment.texture = depthTexture;
@@ -1044,10 +1342,17 @@ public:
 
       ImGui_ImplMetal_NewFrame(rpd);
       ImGui_ImplGlfw_NewFrame();
+      // The offscreen target is sized in pixels, whatever the display's scale.
+      if (headless) {
+        ImGui::GetIO().DisplaySize = ImVec2((float)drawableW, (float)drawableH);
+        ImGui::GetIO().DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+      }
       ImGui::NewFrame();
 
-      drawOverlays(spin_c, charge_c, kr);
-      drawControlPanel(kr, spin_c, charge_c);
+      // QA captures are raw pixels unless overlays are requested explicitly.
+      static const bool qaOverlays = getenv("BH_OVERLAYS") != nullptr;
+      if (!fateDebug && (!qaMode || qaOverlays)) drawOverlays(spin_c, charge_c, kr);
+      if (!fateDebug && !qaMode) drawControlPanel(kr, spin_c, charge_c);
 
       ImGui::Render();
       ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cmd, ren);
@@ -1083,14 +1388,14 @@ public:
       NSUInteger captureW = 0, captureH = 0, captureBpr = 0;
       id<MTLBuffer> captureReadback = nil;
       if (captureThisFrame) {
-          captureW = drawable.texture.width;
-          captureH = drawable.texture.height;
+          captureW = outTex.width;
+          captureH = outTex.height;
           captureBpr = captureW * 8;   // RGBA16Float
           captureReadback = [device newBufferWithLength:captureBpr * captureH
                                                 options:MTLResourceStorageModeShared];
 
           id<MTLBlitCommandEncoder> capBlit = [cmd blitCommandEncoder];
-          [capBlit copyFromTexture:drawable.texture
+          [capBlit copyFromTexture:outTex
                        sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
                         sourceSize:MTLSizeMake(captureW, captureH, 1)
@@ -1101,13 +1406,33 @@ public:
           [capBlit endEncoding];
       }
 
-      [cmd presentDrawable:drawable];
+      if (!headless) [cmd presentDrawable:drawable];
 
       dispatch_semaphore_t sem = frameSemaphore;
       [cmd addCompletedHandler:^(id<MTLCommandBuffer> _) {
           dispatch_semaphore_signal(sem);
       }];
       [cmd commit];
+
+      // Benchmark: serialize on GPU completion and record the frame's
+      // execution time. Serializing is deliberate — it measures the physics,
+      // not the display pipeline's vsync cadence.
+      if (benchMode) {
+        [cmd waitUntilCompleted];
+        if (frameCount > 30) benchMs.push_back((glfwGetTime() - benchT0) * 1000.0);
+        if (frameCount == 149) {
+          std::vector<double> s = benchMs;
+          std::sort(s.begin(), s.end());
+          double sum = 0.0; for (double v : s) sum += v;
+          double mean = s.empty() ? 0.0 : sum / s.size();
+          double p50 = s.empty() ? 0.0 : s[s.size() * 50 / 100];
+          double p90 = s.empty() ? 0.0 : s[s.size() * 90 / 100];
+          printf("BENCH scene frames=%zu mean=%.2fms p50=%.2fms p90=%.2fms "
+                 "fps=%.1f dims=%dx%d\n",
+                 s.size(), mean, p50, p90, s.empty() ? 0.0 : 1000.0 / mean,
+                 drawableW, drawableH);
+        }
+      }
 
       if (exrThisFrame) {
           [cmd waitUntilCompleted];
@@ -1119,8 +1444,12 @@ public:
           uint8_t *data = (uint8_t *)captureReadback.contents;
           char path[512];
           const char* dir = getenv("BH_SHOT_DIR");
-          snprintf(path, sizeof(path), "%s/bh_%d_%d.ppm",
-                   dir ? dir : "/tmp", (int)getpid(), frameCount);
+          if (getenv("BH_STAMP"))
+              snprintf(path, sizeof(path), "%s/bh_%s_%d.ppm",
+                       dir ? dir : "/tmp", getenv("BH_STAMP"), frameCount);
+          else
+              snprintf(path, sizeof(path), "%s/bh_%d_%d.ppm",
+                       dir ? dir : "/tmp", (int)getpid(), frameCount);
           // O_EXCL + O_NOFOLLOW: never truncate an existing file or follow a
           // pre-planted symlink in a world-writable directory.
           int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
@@ -1147,8 +1476,11 @@ public:
                       }
                   }
               }
-              fwrite(rgb.data(), 1, rgb.size(), f);
-              fclose(f);
+              bool ok = fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size() && fclose(f) == 0;
+              if (!ok) {
+                  remove(path);   // never leave a truncated capture behind
+                  printf("Capture write FAILED (disk full?): %s\n", path);
+              } else
               printf("Capture frame %d: %s (%lux%lu) peak=%.3f headroom=%.2f\n",
                      frameCount, path, captureW, captureH, peak, edrHeadroom);
           } else {
@@ -1297,6 +1629,26 @@ public:
       float pxPerRad = winScaleY * 0.5f / thf;
       float beamPx = (g_sim.ehtBeamFwhm / d_rs) * pxPerRad * 0.5f;
       dl->AddCircle(ImVec2(40, winScaleY - 80), std::max(beamPx, 2.0f), linCol(255, 255, 255, 180), 32, 1.5f);
+    } else if (g_sim.lensMode == LENS_TIMEDELAY) {
+      ImVec2 o(12, winScaleY - 64);
+      dl->AddRectFilled(ImVec2(o.x - 6, o.y - 26), ImVec2(o.x + 276, o.y + 30), linCol(0, 0, 0, 160), 6.0f);
+      for (int i = 0; i < 256; i++) {
+        float t = i / 255.0f;
+        // Mirror of delay_map() in geodesic.metal.
+        const glm::vec3 stops[4] = {{0.10f, 0.05f, 0.30f}, {0.00f, 0.45f, 0.55f},
+                                    {0.95f, 0.85f, 0.25f}, {1.00f, 0.98f, 0.92f}};
+        int seg = std::min(int(t * 3.0f), 2);
+        glm::vec3 c = glm::mix(stops[seg], stops[seg + 1], t * 3.0f - float(seg));
+        dl->AddRectFilled(ImVec2(o.x + i, o.y), ImVec2(o.x + i + 1, o.y + 14),
+                          linCol(int(c.r * 255), int(c.g * 255), int(c.b * 255), 255));
+      }
+      dl->AddText(ImVec2(o.x, o.y - 20), linCol(255, 255, 255, 220),
+                  "Light-travel time t along the traced path (rs/c, log scale to 128 rs)");
+      dl->AddText(ImVec2(o.x - 2, o.y + 14), linCol(235, 235, 235, 255), "0");
+      dl->AddText(ImVec2(o.x + 110, o.y + 14), linCol(235, 235, 235, 255), "16 rs");
+      dl->AddText(ImVec2(o.x + 230, o.y + 14), linCol(235, 235, 235, 255), "64-128 rs");
+      dl->AddText(ImVec2(12, winScaleY - 96), linCol(255, 235, 170, 220),
+                  "White = horizon (delay diverges: the frozen star). Nested contours = photon-ring echoes.");
     }
 
     if (g_sim.ovGeodesicFan) {
@@ -1494,8 +1846,14 @@ public:
         ImGui::TextWrapped("Alternative visualizations of the same spacetime.");
         const char* lenses[] = { "Standard (photographic)", "Image order (photon rings)",
                                  "Redshift map (g-factor)", "Checkerboard sky (lensing)",
-                                 "EHT view (beam-blurred)" };
-        ImGui::Combo("Lens", &g_sim.lensMode, lenses, 5);
+                                 "EHT view (beam-blurred)", "Time delay (light travel time)",
+                                 "Polarization (E-vector wheel)" };
+        ImGui::Combo("Lens", &g_sim.lensMode, lenses, 7);
+        ImGui::Checkbox("Polarization transport", &g_sim.polarization);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+            "Parallel-transports a reference polarization vector along every\n"
+            "geodesic (Kerr-Newman, ZAMO frames). The Polarization lens shows\n"
+            "the observed synchrotron E-angle as hue; works with any model.");
         const char* projs[] = { "Perspective", "360 equirectangular (VR)", "Mollweide all-sky" };
         ImGui::Combo("Projection", &g_sim.projection, projs, 3);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(
@@ -1509,6 +1867,31 @@ public:
             "Isolates the relativistic brightness asymmetry:\n"
             "Full = physical; Color shift = Interstellar convention;\n"
             "Off = Luminet-style bolometric image.");
+        const char* obsModes[] = { "Static (ZAMO)", "Circular orbit", "Radial infall", "Radial outflow" };
+        ImGui::Combo("Observer motion", &g_sim.obsMode, obsModes, 4);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+            "Moves the camera relative to the local ZAMO. Circular orbit uses\n"
+            "the exact Kerr-Newman orbital frequency (beta = 1/2 at the\n"
+            "Schwarzschild ISCO); infall/outflow use the speed below. Aberration\n"
+            "and the Doppler/searchlight factor are applied as exact\n"
+            "camera-plane operations (see RENDERING_INVARIANTS.md).");
+        if (g_sim.obsMode >= 2 || (g_sim.obsMode == 1 && g_sim.bhMode == BH_MP_BINARY))
+            ImGui::SliderFloat("Observer speed (v/c)", &g_sim.obsBeta, 0.0f, 0.99f);
+        const char* camPaths[] = { "Free (user control)", "Orbit", "Dolly in", "Plunge" };
+        ImGui::Combo("Camera path", &g_sim.camPath, camPaths, 4);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+            "Drives the camera as a pure function of path time — the same\n"
+            "determinism the export pipeline needs. Start pose is captured\n"
+            "when you press Play; radius floors: 2 rs (dolly), ~1.15 rs\n"
+            "(plunge, outside every KN horizon).");
+        if (g_sim.camPath != 0) {
+            ImGui::Checkbox("Play path", &g_sim.camPathPlay);
+            ImGui::SameLine();
+            if (ImGui::Button("Restart"))
+                { g_sim.camPathT = 0.0f; pathCaptured = false; }
+            ImGui::SliderFloat("Path period (s)", &g_sim.pathPeriod, 2.0f, 120.0f, "%.0f",
+                               ImGuiSliderFlags_Logarithmic);
+        }
         ImGui::Checkbox("Orbit markers", &g_sim.ovMarkers);
         ImGui::SameLine();
         ImGui::Checkbox("Critical curve", &g_sim.ovCriticalCurve);
@@ -1599,17 +1982,26 @@ public:
       stillPending = false;
       int W = 3840, H = 2160;
       if (const char* e = getenv("BH_STILL_W")) { W = atoi(e); H = W * 9 / 16; }
+      if (const char* e = getenv("BH_STILL_H")) { H = atoi(e); }   // explicit aspect override
       exportStill(W, H, 256, g_sim.projection);
     }
   }
 
-  void exportStill(int W, int H, int samples, int projection) {
-    // Spherical projections are 2:1 by definition — a 16:9 equirect is
-    // stretched by every player, and the Mollweide ellipse test stops
-    // matching the frame. Enforce it here so every caller is covered.
-    if (projection != PROJ_PERSPECTIVE) H = W / 2;
-    // BUG 3: Metal aborts (assertion, not a nil return) above 16384 texels.
-    W = std::min(W, 16384); H = std::min(H, 16384);
+  void exportStill(int W, int H, int samples, int projection,
+                   const char* name = nullptr) {
+    // `name` (optional): deterministic filename for the SEQ export. Legacy
+    // callers pass nullptr and keep pid-based names. Set just before the
+    // writeEXR call so the early-return abort paths cannot leave it dangling.
+    // Clamp FIRST, then re-derive H from the clamped W: independent min-only
+    // clamps could break the enforced 2:1 spherical guarantee, and a
+    // negative/zero BH_PANO_W must never reach Metal texture creation.
+    // Metal ABORTS (assertion, not a nil return) above 16384 texels.
+    W = std::clamp(W, 64, 16384);
+    if (projection != PROJ_PERSPECTIVE) {
+      H = W / 2;                       // 2:1 by definition — always re-derived
+    } else {
+      H = std::clamp(H, 64, 16384);
+    }
     printf("Reference still: %dx%d, %d samples, projection %d ...\n",
            W, H, samples, projection);
     MTLTextureDescriptor *td = [MTLTextureDescriptor
@@ -1626,12 +2018,21 @@ public:
     sd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
     sd.storageMode = MTLStorageModePrivate;
     id<MTLTexture> stats = [device newTextureWithDescriptor:sd];
+    if (!rt || !acc[0] || !acc[1] || !stats) {
+      printf("Export aborted: texture allocation failed (%dx%d — out of "
+             "memory or over the device limit)\n", W, H);
+      return;
+    }
     id<MTLBuffer> activeBuf = [device newBufferWithLength:sizeof(uint32_t)
                                                   options:MTLResourceStorageModeShared];
     *(uint32_t *)activeBuf.contents = 0;
     id<MTLBuffer> camB = [device newBufferWithLength:sizeof(CameraData) options:MTLResourceStorageModeShared];
     id<MTLBuffer> sysB = [device newBufferWithLength:sizeof(SystemUniforms) options:MTLResourceStorageModeShared];
     id<MTLBuffer> objB = [device newBufferWithLength:sizeof(ObjectsUniform) options:MTLResourceStorageModeShared];
+    if (!activeBuf || !camB || !sysB || !objB) {
+      printf("Export aborted: uniform buffer allocation failed\n");
+      return;
+    }
     memcpy(camB.contents, camBuffer[currentFrame].contents, sizeof(CameraData));
     memcpy(sysB.contents, sysUniformBuffer[currentFrame].contents, sizeof(SystemUniforms));
     memcpy(objB.contents, objUniformBuffer[currentFrame].contents, sizeof(ObjectsUniform));
@@ -1663,7 +2064,8 @@ public:
     int base = std::max(16, samples / 2);
     int total = samples * 3;                    // refine budget ceiling
     sp->refine_tol = 0.015f;
-    if (const char* e = getenv("BH_REFINE_TOL")) sp->refine_tol = (float)atof(e);
+    if (const char* e = getenv("BH_REFINE_TOL"))
+      sp->refine_tol = std::clamp((float)atof(e), 1e-4f, 0.5f);
 
     int cur = 0;
     for (int i = 0; i < total; i++) {
@@ -1673,7 +2075,7 @@ public:
       sp->accum_mode = (i < base) ? ACCUM_WELFORD : ACCUM_REFINE;
       @autoreleasepool {
         id<MTLCommandBuffer> cb = [commandQueue commandBuffer];
-        MTLSize tpg = MTLSizeMake(32, 8, 1);
+        MTLSize tpg = MTLSizeMake(64, 1, 1);
         id<MTLComputeCommandEncoder> ray = [cb computeCommandEncoder];
         [ray setComputePipelineState:raytracePSO];
         [ray setTexture:rt atIndex:0];
@@ -1719,6 +2121,11 @@ public:
     printf("  %d base + %d refine samples/px max\n", base, total - base);
     NSUInteger bpr = W * 8;
     id<MTLBuffer> rb = [device newBufferWithLength:bpr * H options:MTLResourceStorageModeShared];
+    if (!rb) {
+      printf("Export aborted: readback buffer allocation failed (%zu bytes)\n",
+             (size_t)(bpr * H));
+      return;
+    }
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [commandQueue commandBuffer];
       id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1729,7 +2136,9 @@ public:
       [bl endEncoding];
       [cb commit]; [cb waitUntilCompleted];
     }
+    exrNameOverride = name;
     writeEXR(rb, W, H, bpr, samples - 1, projection);
+    exrNameOverride = nullptr;
   }
 
   void resize(int w, int h) {
@@ -1742,12 +2151,16 @@ public:
     bloomTex = nil;
     bloomBlurTex = nil;
     depthTexture = nil;
+    offTex = nil;
     createResources();
   }
 };
 
+// Unattended runs take all state from the environment and ignore live input.
+static bool scriptedRun() { return qaMode || benchMode || seqFrames > 0; }
+
 void mouseCallback(GLFWwindow *w, int btn, int act, int mods) {
-  if (qaMode) return;   // deterministic captures: ignore live input
+  if (scriptedRun()) return;
   // Releases must ALWAYS clear the drag state, even over the ImGui panel —
   // otherwise a release there leaves the camera stuck in drag mode.
   if (btn == GLFW_MOUSE_BUTTON_LEFT && act == GLFW_RELEASE) {
@@ -1763,7 +2176,7 @@ void mouseCallback(GLFWwindow *w, int btn, int act, int mods) {
 }
 
 void cursorCallback(GLFWwindow * /*w*/, double x, double y) {
-  if (qaMode) return;
+  if (scriptedRun()) return;
   float dx = float(x - camera.lastX); float dy = float(y - camera.lastY);
   camera.lastX = x; camera.lastY = y;    // keep tracking even over the panel
   if (ImGui::GetIO().WantCaptureMouse && !camera.dragging && !camera.panning) return;
@@ -1780,7 +2193,7 @@ void cursorCallback(GLFWwindow * /*w*/, double x, double y) {
 }
 
 void scrollCallback(GLFWwindow * /*w*/, double /*xoff*/, double yoff) {
-  if (qaMode) return;
+  if (scriptedRun()) return;
   if (ImGui::GetIO().WantCaptureMouse) return;
   camera.radius *= (1.0f - float(yoff) * 0.1f);
   const float minR = (float)(SagA_rs * 2.5);
@@ -1790,13 +2203,14 @@ void scrollCallback(GLFWwindow * /*w*/, double /*xoff*/, double yoff) {
 
 void keyCallback(GLFWwindow *w, int key, int /*scancode*/, int action, int /*mods*/) {
   if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) glfwSetWindowShouldClose(w, GLFW_TRUE);
+  if (scriptedRun()) return;
   if (ImGui::GetIO().WantCaptureKeyboard) return;
   if (key == GLFW_KEY_P && action == GLFW_PRESS) screenshotPending = true;
   if (key == GLFW_KEY_E && action == GLFW_PRESS) exrPending = true;
   if (key == GLFW_KEY_3 && action == GLFW_PRESS) panoPending = true;
   if (key == GLFW_KEY_R && action == GLFW_PRESS) stillPending = true;
   // L cycles the learning lens.
-  if (key == GLFW_KEY_L && action == GLFW_PRESS) g_sim.lensMode = (g_sim.lensMode + 1) % 5;
+  if (key == GLFW_KEY_L && action == GLFW_PRESS) g_sim.lensMode = (g_sim.lensMode + 1) % (LENS_POLARIZATION + 1);
 }
 
 int main() {
@@ -1812,17 +2226,36 @@ int main() {
   // QA harness (headless-ish visual regression): BH_QA=1 captures frame 90,
   // exits at frame 100. BH_ELEV/BH_AZIM/BH_SPIN/BH_CHARGE/BH_LENS override state.
   qaMode = getenv("BH_QA") != nullptr;
+  benchMode = getenv("BH_BENCH") != nullptr;
+  headless = getenv("BH_HEADLESS") != nullptr;
   if (const char* e = getenv("BH_ELEV"))   camera.elevation = std::clamp((float)atof(e), 0.05f, PI_F - 0.05f);
   if (const char* e = getenv("BH_AZIM"))   camera.azimuth = (float)atof(e);
   if (const char* e = getenv("BH_SPIN"))   g_sim.blackHoleSpin = std::clamp((float)atof(e), -1.0f, 1.0f);
   if (const char* e = getenv("BH_CHARGE")) { g_sim.blackHoleCharge = std::clamp((float)atof(e), 0.0f, 1.0f); g_sim.enCharge = g_sim.blackHoleCharge > 0.0f; }
-  if (const char* e = getenv("BH_LENS"))   g_sim.lensMode = std::clamp(atoi(e), 0, 4);
+  if (const char* e = getenv("BH_LENS"))   g_sim.lensMode = std::clamp(atoi(e), 0, 6);
+  if (const char* e = getenv("BH_POL"))    g_sim.polarization = atoi(e) != 0;
   if (const char* e = getenv("BH_BEAMING"))g_sim.beamingMode = std::clamp(atoi(e), 0, 2);
+  if (const char* e = getenv("BH_OBSMODE")) g_sim.obsMode = std::clamp(atoi(e), 0, 3);
+  if (const char* e = getenv("BH_OBSBETA")) g_sim.obsBeta = std::clamp((float)atof(e), 0.0f, 0.99f);
+  // Sequential animation export (mutually exclusive with QA: the exporter
+  // wants the live pipeline advancing under a pinned clock, QA wants a
+  // single pinned capture). BH_SEQ wins and clears qaMode.
+  if (const char* e = getenv("BH_SEQ")) {
+    seqFrames = std::clamp(atoi(e), 1, 10000);
+    qaMode = false;
+  }
+  if (const char* e = getenv("BH_SEQ_SPP")) seqSpp = std::clamp(atoi(e), 1, 256);
+  if (const char* e = getenv("BH_SEQ_W")) { seqW = atoi(e); seqH = seqW * 9 / 16; }
+  if (const char* e = getenv("BH_SEQ_H"))   seqH = atoi(e);
+  if (const char* e = getenv("BH_PATH"))        g_sim.camPath = std::clamp(atoi(e), 0, 3);
+  if (const char* e = getenv("BH_PATH_PLAY"))   g_sim.camPathPlay = atoi(e) != 0;
+  if (const char* e = getenv("BH_PATH_PERIOD")) g_sim.pathPeriod = std::clamp((float)atof(e), 1.0f, 600.0f);
   if (getenv("BH_JETS")) g_sim.enJets = true;
   if (const char* e = getenv("BH_MODEL")) g_sim.diskModel = std::clamp(atoi(e), 0, 1);
   if (const char* e = getenv("BH_ALPHA")) g_sim.torusAlpha = (float)atof(e);
   if (const char* e = getenv("BH_ABSORB")) g_sim.torusAbsorb = (float)atof(e);
   if (getenv("BH_NOEDR")) g_sim.enEDR = false;
+  if (getenv("BH_NODISK")) g_sim.enDisk = false;   // bare-geodesic fate probes
   if (getenv("BH_ANALYTIC")) g_sim.analyticSolver = true;
   if (const char* e = getenv("BH_ROUT")) g_sim.diskOuterRadius = (float)atof(e);
   if (const char* e = getenv("BH_BINARY")) {
@@ -1831,7 +2264,11 @@ int main() {
   }
   if (const char* e = getenv("BH_M2")) g_sim.mpM2 = (float)atof(e);
   if (const char* e = getenv("BH_PROJ")) g_sim.projection = std::clamp(atoi(e), 0, 2);
-  if (const char* e = getenv("BH_RADIUS")) camera.radius = (float)(SagA_rs * atof(e));
+  // Camera radius: clamp to a sane physical envelope — outside the horizon
+  // but inside any sane framing range (rs units). An unclamped value reaches
+  // the raytrace kernel verbatim.
+  if (const char* e = getenv("BH_RADIUS"))
+    camera.radius = (float)(SagA_rs * std::clamp(atof(e), 1.05, 2000.0));
 
   if (const char* e = getenv("BH_OVERLAYS")) {   // any of: m(arkers) c(ritical) f(an) g(rid)
     g_sim.ovMarkers       = strchr(e, 'm') != nullptr;
@@ -1881,8 +2318,26 @@ int main() {
     glfwPollEvents();
     engine.render((int)objects.size());
     engine.servicePendingExports();
+    if (seqFrames > 0 && frameCount >= 2) {
+      // One still-pipeline frame per loop iteration. The live render above
+      // keeps the uniform buffers fresh (N-body, path pose, exposure) and
+      // exportStill snapshots them synchronously; frame 1 is skipped because
+      // the buffers hold their first fill only after it. The pose exported
+      // is exactly the one render() just simulated: the path advanced by the
+      // pinned 1/60 s cadence inside render().
+      seqW = std::clamp(seqW, 256, 3840);
+      seqH = (g_sim.projection != PROJ_PERSPECTIVE) ? seqW / 2
+                                                    : std::clamp(seqH, 256, 2160);
+      char name[64];
+      snprintf(name, sizeof(name), "seq_%04d.exr", seqExported + 1);
+      engine.exportStill(seqW, seqH, seqSpp, g_sim.projection, name);
+      seqExported++;
+      if (seqExported >= seqFrames) glfwSetWindowShouldClose(window, GLFW_TRUE);
+    }
     if (qaMode) {
-      if (frameCount == 90) {
+      int qaCaptureFrame = 90;
+      if (const char* e = getenv("BH_FATE_FRAME")) qaCaptureFrame = std::clamp(atoi(e), 1, 99);
+      if (frameCount == qaCaptureFrame) {
         screenshotPending = true;
         if (getenv("BH_EXR")) exrPending = true;
         if (getenv("BH_PANO")) panoPending = true;
@@ -1890,6 +2345,7 @@ int main() {
       }
       if (frameCount >= 100) glfwSetWindowShouldClose(window, GLFW_TRUE);
     }
+    if (benchMode && frameCount >= 150) glfwSetWindowShouldClose(window, GLFW_TRUE);
   }
   glfwTerminate();
   return 0;
