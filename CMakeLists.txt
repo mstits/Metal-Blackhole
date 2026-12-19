@@ -15,6 +15,14 @@ find_library(METALKIT_FRAMEWORK MetalKit REQUIRED)
 find_library(MPS_FRAMEWORK MetalPerformanceShaders REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)          # system zlib, for ZIP-compressed OpenEXR
+
+# Multi-config generators (Xcode, Ninja Multi-Config) place binaries in
+# Debug/ or Release/ subdirectories; the runtime shader-compile fallback and
+# the metallib lookup both resolve next to the executable, so everything the
+# app loads at runtime must follow it.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 # Executable
 add_executable(MetalBlackhole
@@ -43,7 +51,7 @@ target_include_directories(MetalBlackhole PRIVATE
 target_link_libraries(MetalBlackhole PRIVATE
     glfw
     glm::glm
-    z                    # zlib, for ZIP-compressed OpenEXR output
+    ZLIB::ZLIB           # for ZIP-compressed OpenEXR output
     ${METAL_FRAMEWORK}
     ${QUARTZCORE_FRAMEWORK}
     ${COCOA_FRAMEWORK}
@@ -63,9 +71,15 @@ target_compile_options(MetalBlackhole PRIVATE
 set(SHADER_SRC ${CMAKE_CURRENT_SOURCE_DIR}/shaders/geodesic.metal)
 set(SHADER_HDR ${CMAKE_CURRENT_SOURCE_DIR}/include/ShaderCommon.h)
 
+# geodesic.metallib is a real OUTPUT (not a BYPRODUCT) so that deleting it
+# repairs on the next `make`; a BYPRODUCT is never tracked, so a deleted or
+# truncated metallib would silently persist. build_metallib.sh skips the
+# metallib step gracefully when no full Xcode toolchain is present (CLT-only
+# machines fall back to runtime shader compilation).
 add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/geodesic.metal ${CMAKE_BINARY_DIR}/ShaderCommon.h
-    BYPRODUCTS ${CMAKE_BINARY_DIR}/geodesic.metallib
+    OUTPUT ${CMAKE_BINARY_DIR}/geodesic.metal
+           ${CMAKE_BINARY_DIR}/ShaderCommon.h
+           ${CMAKE_BINARY_DIR}/geodesic.metallib
     COMMAND ${CMAKE_COMMAND} -E copy ${SHADER_SRC} ${CMAKE_BINARY_DIR}/geodesic.metal
     COMMAND ${CMAKE_COMMAND} -E copy ${SHADER_HDR} ${CMAKE_BINARY_DIR}/ShaderCommon.h
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_metallib.sh

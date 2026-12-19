@@ -18,6 +18,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <zlib.h>
 #ifdef EXR_PARALLEL
 #include <dispatch/dispatch.h>
@@ -102,7 +104,13 @@ static int exr_write(const char *path, const exr_image *im){
   const int nchunk=(H+lines-1)/lines;
   const size_t rowb=(size_t)W*nch*psz, maxraw=rowb*(size_t)lines;
 
-  FILE *f=fopen(path,"wb"); if(!f) return -2;
+  // O_NOFOLLOW: never clobber a symlink planted on the output name (same
+  // hardening the PPM capture path applies). O_TRUNC keeps the
+  // overwrite-on-reexport UX; O_EXCL would make a second export fail.
+  int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC, 0644);
+  if(fd < 0) return -2;
+  FILE *f = fdopen(fd, "wb");
+  if(!f){ close(fd); return -2; }
   #define W32(v) do{ uint32_t _t=(uint32_t)(v); fwrite(&_t,4,1,f);}while(0)
   #define WI32(v) do{ int32_t _t=(int32_t)(v); fwrite(&_t,4,1,f);}while(0)
   #define WF32(v) do{ float _t=(float)(v); fwrite(&_t,4,1,f);}while(0)
@@ -143,16 +151,21 @@ static int exr_write(const char *path, const exr_image *im){
     int y0=(int)ci*lines, nl=(H-y0<lines)?(H-y0):lines;
     size_t rawn=rowb*(size_t)nl;
     uint8_t *raw=(uint8_t*)malloc(rawn);
+    if(!raw){ buf[ci]=0; len[ci]=0; return; }        // encode loop: checked below  (void return OK in block)
     for(int ly=0;ly<nl;ly++) exr__pack_line(im,y0+ly,raw+rowb*(size_t)ly);
     if(im->compression==EXR_ZIP){
       uint8_t *tmp=(uint8_t*)malloc(rawn);
       uint8_t *z=(uint8_t*)malloc((size_t)zcap);
-      exr__zip_pre(tmp,raw,rawn);
-      uLongf zn=zcap;
-      if(compress2(z,&zn,tmp,(uLong)rawn,Z_DEFAULT_COMPRESSION)==Z_OK && zn<rawn){
-        buf[ci]=z; len[ci]=zn; free(raw);
-      } else { buf[ci]=raw; len[ci]=rawn; free(z); }   // incompressible: store raw
-      free(tmp);
+      if(!tmp || !z){                                // degrade to store-raw
+        free(tmp); free(z); buf[ci]=raw; len[ci]=rawn;
+      } else {
+        exr__zip_pre(tmp,raw,rawn);
+        uLongf zn=zcap;
+        if(compress2(z,&zn,tmp,(uLong)rawn,Z_DEFAULT_COMPRESSION)==Z_OK && zn<rawn){
+          buf[ci]=z; len[ci]=zn; free(raw);
+        } else { buf[ci]=raw; len[ci]=rawn; free(z); }   // incompressible: store raw
+        free(tmp);
+      }
     } else { buf[ci]=raw; len[ci]=rawn; }
   #ifdef EXR_PARALLEL
   });
@@ -161,21 +174,31 @@ static int exr_write(const char *path, const exr_image *im){
   #endif
 
   // --- serial write in chunk order ---
+  // Every failure path must unlink the partial file: a half-written .exr is
+  // worse than no file — it silently poisons A/B reference tooling.
+  int write_err = 0;
   for(int ci=0;ci<nchunk;ci++){
+    if(!buf[ci]){ write_err = -5; break; }         // chunk allocation failed
     offs[ci]=(int64_t)ftell(f);
     WI32(ci*lines); WI32((int32_t)len[ci]);
-    fwrite(buf[ci],1,len[ci],f);
-    free(buf[ci]);
+    if(fwrite(buf[ci],1,len[ci],f)!=len[ci]){ write_err = -4; break; }
+    free(buf[ci]); buf[ci]=0;
   }
-  fseek(f,tbl,SEEK_SET);
-  fwrite(offs,8,(size_t)nchunk,f);
+  if(!write_err){
+    fseek(f,tbl,SEEK_SET);
+    if(fwrite(offs,8,(size_t)nchunk,f)!=(size_t)nchunk) write_err = -4;
+  }
   free(offs); free(buf); free(len);
-  int err=ferror(f);
+  int err = ferror(f) ? -4 : 0;
   #undef W32
   #undef WI32
   #undef WF32
   #undef WS
   #undef ATTR
-  return (fclose(f)||err)?-4:0;
+  int rc;
+  if(write_err) rc = write_err;
+  else { rc = (fclose(f)||err) ? -4 : 0; f = 0; }
+  if(rc){ if(f) fclose(f); remove(path); }
+  return rc;
 }
 #endif

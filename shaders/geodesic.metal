@@ -96,31 +96,105 @@ static inline float3 hot_map(float t) {
                   clamp(3.0f * t - 2.0f, 0.0f, 1.0f));
 }
 
+// Sequential "delay" colormap (indigo -> teal -> yellow -> white) for the
+// time-delay lens. Luminance rises monotonically, so no two delays share a
+// color. Mirrored by the legend in src/main.mm.
+static inline float3 delay_map(float t) {
+    t = clamp(t, 0.0f, 1.0f) * 3.0f;
+    const float3 c0 = float3(0.10f, 0.05f, 0.30f);
+    const float3 c1 = float3(0.00f, 0.45f, 0.55f);
+    const float3 c2 = float3(0.95f, 0.85f, 0.25f);
+    const float3 c3 = float3(1.00f, 0.98f, 0.92f);
+    if (t < 1.0f) return mix(c0, c1, t);
+    if (t < 2.0f) return mix(c1, c2, t - 1.0f);
+    return mix(c2, c3, t - 2.0f);
+}
+
+// Fate-probe snapshots are loop-carried state that costs every ray registers.
+// The host defines BH_TELEMETRY=1 only when BH_FATE_DEBUG is set.
+#ifndef BH_TELEMETRY
+#define BH_TELEMETRY 0
+#endif
+
 // --- BACKGROUND ---
 
-static inline half3 sampleBackground_half(float3 rd, float time, float scint, float nebula_int) {
-    // Default: dark, smooth sky. The procedural starfield is a moiré factory
-    // under single-sample raycasting through curved spacetime; the cinematic
-    // toggles bring it back, and temporal accumulation (jittered rays) tames it.
+// Nominal photospheric temperature of the procedural point stars (K). The
+// Doppler color shift treats them as blackbodies at this temperature: a
+// blackbody observed with Doppler factor D is EXACTLY a blackbody at D*T
+// (Wien covariance: B_nu(T)/nu^3 invariance gives B_nu(D*T)(nu) =
+// D^3 * B_nu(T)(nu/D)), so the chromatic factor is the blackbody_color LUT
+// ratio and the D^4 bolometric factor already applied is the other half of
+// the exact law. The star sprites' RGB is not literally that blackbody, but
+// the HUE shift is the right one and the static-camera case is bit-exact
+// (ratio = blackbody_color(T)/blackbody_color(T) = (1,1,1)).
+#define T_STAR 6500.0f
+
+static inline float3 star_doppler_tint(float D) {
+    // Guard: D comes from gamma(1 + beta*d) >= 0; a degenerate D<=0 must not
+    // reach log10 inside blackbody_color.
+    D = max(D, 1e-3f);
+    float3 c_shift = blackbody_color(T_STAR * D);
+    float3 c_rest  = blackbody_color(T_STAR);
+    return float3(c_shift.x / c_rest.x, c_shift.y / c_rest.y,
+                  c_shift.z / c_rest.z);
+}
+
+static inline void sampleBackground_parts(float3 rd, float time, float scint,
+                                          float nebula_int,
+                                          thread half3& nebula,
+                                          thread half3& stars) {
+    // Default: dark, smooth sky. Under single-sample raycasting through
+    // curved spacetime the star layer is point-sampled against a lensing
+    // map whose magnification swings by orders of magnitude — a moiré
+    // factory. Two tames: (1) stars are SMOOTH SPRITES (hashed center inside
+    // the cell, Gaussian profile in angular distance) instead of binary
+    // cell hits, and (2) the sprite is accumulated over the 27-cell
+    // neighborhood so a star near a cell edge is seen from BOTH sides —
+    // without the neighborhood scan the profile would be clipped exactly at
+    // the cell grid, replacing point aliasing with grid aliasing. Temporal
+    // accumulation (jittered rays) does the rest.
     float n1 = (float)noise_half(rd * 2.5f + time * 0.04f);
     float n2 = (float)noise_half(rd * 4.5f - time * 0.02f);
-    half3 nebula = mix(half3(0.001h, 0.002h, 0.006h),
-                      half3(0.012h, 0.006h, 0.024h),
-                      (half)n1 * 0.5h + 0.5h) * (half)nebula_int;
+    nebula = mix(half3(0.001h, 0.002h, 0.006h),
+                 half3(0.012h, 0.006h, 0.024h),
+                 (half)n1 * 0.5h + 0.5h) * (half)nebula_int;
     nebula += half3(0.04h, 0.015h, 0.06h) * pow(max(0.0f, n2), 4.0f) * (half)nebula_int;
 
-    half3 col = nebula;
+    stars = half3(0.0h);
     if (scint > 0.0f) {
-        float3 p = rd * 600.0f;
+        const float GRID = 600.0f;
+        // Sprite width ~ 0.3 cell: compact enough that the profile is < 0.5%
+        // at the 1-cell edge of the guaranteed 27-neighborhood coverage (a
+        // wider sprite would leave a faint square clip ring at the scan
+        // boundary), yet ~1 camera pixel at default FOV — smooth where the
+        // pixel resolves it, and the lensed demagnification map does the rest.
+        const float SIGMA = 0.0005f;
+        float3 p = rd * GRID;
         float3 id = floor(p);
-        float h = hash13(id);
-        if (h > 0.99995f) {
-            float pulse = 1.0f + scint * 0.5f * sin(time * 4.0f + h * 100.0f);
-            col += half3(0.9h, 1.0h, 1.2h)
-                 * (half)(pulse * pow(hash13(id + 0.5f), 30.0f) * 4.0f);
+        for (int oz = -1; oz <= 1; oz++) {
+            for (int oy = -1; oy <= 1; oy++) {
+                for (int ox = -1; ox <= 1; ox++) {
+                    float3 cid = id + float3(float(ox), float(oy), float(oz));
+                    float h = hash13(cid);
+                    if (h > 0.99995f) {
+                        // Star center: hashed offset inside the cell — the
+                        // offset stays within ±0.3 cell so the sprite core
+                        // is well inside the triggering cell and the
+                        // neighborhood scan covers the full profile.
+                        float3 o = float3(hash13(cid + 11.7f),
+                                          hash13(cid + 23.3f),
+                                          hash13(cid + 37.9f)) - 0.5f;
+                        float3 p_star = (cid + 0.5f + 0.6f * o) / GRID;
+                        float dstar = length(rd - normalize(p_star));
+                        float sprite = exp(-dstar * dstar / (2.0f * SIGMA * SIGMA));
+                        float pulse = 1.0f + scint * 0.5f * sin(time * 4.0f + h * 100.0f);
+                        stars += half3(0.9h, 1.0h, 1.2h)
+                               * (half)(pulse * pow(hash13(cid + 0.5f), 30.0f) * 4.0f * sprite);
+                    }
+                }
+            }
         }
     }
-    return col;
 }
 
 // Lat-long checkerboard sky for the lensing-map lens: makes light deflection
@@ -194,7 +268,22 @@ struct KerrConst {
     float QC;       // Carter constant
     float L_arr;    // the photon's impact ratio xi = L/E = -L: used by the
                     // emitter g-factor g = 1/(U^t (1 - Omega xi)).
+    float sin_wall; // |sin(theta)| at the polar turning point Theta = 0
+    float th_wall;  // the same point as an angle in [0, pi/2]
 };
+
+// Polar turning point: the smaller root x = sin^2(theta) of
+//   a^2 x^2 - (QC + L^2 + a^2) x + L^2 = 0.
+// Written as 2L^2 / (b + sqrt(b^2 - 4 a^2 L^2)). The textbook form
+// (b - sqrt(...)) / (2 a^2) subtracts nearly equal numbers: in fp32 it returns
+// zero for |L| < ~0.01 at b ~ 60, which removes the wall for exactly the
+// near-axis rays that need it. This form also covers a = 0.
+static inline float kerr_sin_wall(float a2, float L, float QC) {
+    float L2 = L * L;
+    float b  = QC + L2 + a2;
+    float root = sqrt(max(b * b - 4.0f * a2 * L2, 0.0f));
+    return sqrt(clamp(2.0f * L2 / max(b + root, 1e-30f), 0.0f, 1.0f));
+}
 
 static inline float kerr_Sigma(float r, float cos_th, float a2) {
     return r * r + a2 * cos_th * cos_th;
@@ -211,12 +300,31 @@ static inline float kerr_R(float r, KerrConst k) {
 }
 
 static inline float kerr_Theta(float cos_th, float sin_th, KerrConst k) {
-    float s2 = max(sin_th * sin_th, 1e-4f);
+    // Floor sin^2 at 1e-12, NOT the 1e-4 the old guard used. The theta
+    // potential Theta = QC + a^2 c^2 - L^2 c^2 / sin^2 must evaluate TRUE
+    // near the axis: for a ray grazing the axis at rho_min = |L|/sqrt(QC)
+    // below the old 1e-4 floor, the clamped Theta read positive inside the
+    // geometrically forbidden band, the closed-loop residual then looked
+    // on-shell there, and the (pr, pth) rescue scaled the state onto a fake
+    // constraint surface — past the radial turning point and into a capture
+    // that does not exist (b is far above b_crit for these rays). With the
+    // 1e-12 floor the forbidden band reads Theta < 0 as it should: the
+    // rescue's qr > 0 guard skips it and the controller sees the real
+    // residual. fp32-safe: L^2/sin^2 at sin = 1e-6 is 1e8 * L^2, far below
+    // the 3.4e38 half of fp32's range. Rays with sin >= 1e-4 are untouched,
+    // so healthy trajectories keep their exact arithmetic.
+    float s2 = max(sin_th * sin_th, 1e-12f);
     return k.QC + k.a2 * cos_th * cos_th - k.L * k.L * cos_th * cos_th / s2;
 }
 
-// Geodesic state and its lambda-derivative.
-struct GeoState { float r, th, ph, pr, pth; };
+// Geodesic state and its lambda-derivative. The 6th component is the BL
+// coordinate time t (for the time-delay lens): for a KN null geodesic,
+// dt/dλ = g^{tν} p_ν = [E·A − a(r − Q²)L] / (ΣΔ), with
+// A = (r²+a²)² − a²Δ sin²θ. The past-directed E=−1 congruence makes dt/dλ < 0
+// (λ increases into the past); the lens shows the flight time −t. At a=Q=0
+// this reduces to |dt/dλ| = r/(r−1): 1 at infinity, diverging at the horizon —
+// exactly the Shapiro delay structure.
+struct GeoState { float r, th, ph, pr, pth, t; };
 
 static inline GeoState kerr_rhs(GeoState s, KerrConst k) {
     float c = cos(s.th);
@@ -238,15 +346,60 @@ static inline GeoState kerr_rhs(GeoState s, KerrConst k) {
     d.r   = Delta * s.pr * inv_Sigma;
     d.th  = s.pth * inv_Sigma;
     d.ph  = ((k.a * (k.E * (s.r - k.Q2)) - k.a2 * k.L) / max(Delta, 1e-9f) + k.L / s2) * inv_Sigma;
+    // NOTE on exactness: the full Hamiltonian p-dot also carries -d(1/Sigma)
+    // terms: p_r dot_true = p_r dot_here + (Sigma'/Sigma) * H, likewise for
+    // p_theta with Sigma_theta = -2 a^2 sin(th) cos(th). On the null
+    // constraint surface H = g^munu p_mu p_nu = 0 those terms vanish
+    // IDENTICALLY, so this RHS is the exact Kerr-Newman null-geodesic flow.
+    // Launch momenta are built null by construction (unit rd through the ZAMO
+    // tetrad — see the raytrace kernel); a non-null state would integrate a
+    // timelike/spacelike orbit and drift off the LC connection by
+    // (dSigma/Sigma)*H per unit lambda. Tests 32/33 pin both facts.
     d.pr  = (RoDp - Dp * s.pr * s.pr) * 0.5f * inv_Sigma;
-    d.pth = (-2.0f * k.a2 * sn * c + 2.0f * k.L * k.L * c / (s2 * sn_g)) * 0.5f * inv_Sigma;
+    // p_theta dot: the a^2 geometric term is bounded (|2 a^2 s c| <= a^2);
+    // the L^2 polar-wall term diverges as sin^-3 toward the BL axis. The
+    // divergence lives ENTIRELY inside the kinematically forbidden band
+    // (Theta < 0), where no null direction exists and no accurate state ever
+    // goes (the true trajectory turns exactly at Theta = 0). So the wall
+    // force is evaluated as: TRUE force where Theta > 0 (the entire physical
+    // approach and departure — exact dynamics, exact Carter conservation,
+    // no clamp-induced residual plateau), ZERO where Theta <= 0 (RK4 stage
+    // states that dip past the wall get a bounded kick instead of a 1/s^3
+    // explosion; the hard-wall reflection after the step supplies the exact
+    // elastic bounce there). This replaced an earlier magnitude clamp
+    // (wall_fmax = 2000*Sigma), which could not conserve (L, QC) inside its
+    // zone: the residual plateaued at ~5e-5 — under the rescue threshold,
+    // over the halving threshold — pinning h_scale at its floor and crawling
+    // wall-grazing rays into budget exhaustion.
+    // The wall force F = 2 L^2 c / sin^3 is FROZEN at its wall-edge value
+    // (evaluated at sin = |sin(theta_min)|) inside the forbidden band,
+    // where the true force would explode as 1/sin^3. Freezing (rather than
+    // the earlier zeroing) keeps the force CONTINUOUS at the band edge: a
+    // hard jump there fed the closed-loop residual a ~6e-5 artifact every
+    // straddling step, which sits in the halving band (1e-5, 1e-4) and
+    // pinned h_scale at its floor — wall transits crawled 6x slower than
+    // the same transit in fp64 and pole-on-view rays exhausted their whole
+    // budget hovering at the wall. The frozen value still points outward
+    // (restoring), the states that deep are transient RK4 stage debris
+    // anyway, and the hard-wall reflection after the step supplies the
+    // exact elastic bounce.
+    float wall_f = 0.0f;
+    if (k.L != 0.0f) {
+        float s_min = k.sin_wall;
+        float sn_f  = (sn >= 0.0f) ? max(sn, s_min) : min(sn, -s_min);
+        wall_f = 2.0f * k.L * k.L * c / (sn_f * sn_f * sn_f);
+    }
+    d.pth = (-2.0f * k.a2 * sn * c + wall_f) * 0.5f * inv_Sigma;
+    // Coordinate time (time-delay lens): dt/dλ = [E·A − a(r−Q²)L]/(ΣΔ).
+    float A = (s.r * s.r + k.a2) * (s.r * s.r + k.a2) - k.a2 * Delta * s2;
+    d.t   = (k.E * A - k.a * (s.r - k.Q2) * k.L) / (Sigma * max(Delta, 1e-9f));
     return d;
 }
 
 static inline GeoState geo_add(GeoState s, GeoState d, float h) {
     GeoState o;
     o.r = s.r + h * d.r;  o.th = s.th + h * d.th;  o.ph = s.ph + h * d.ph;
-    o.pr = s.pr + h * d.pr;  o.pth = s.pth + h * d.pth;
+    o.pr = s.pr + h * d.pr;  o.pth = s.pth + h * d.pth;  o.t = s.t + h * d.t;
     return o;
 }
 
@@ -262,7 +415,325 @@ static inline GeoState kerr_rk4(GeoState s, float h, KerrConst k) {
     o.ph  = s.ph  + h * (k1.ph  + 2.0f * (k2.ph  + k3.ph)  + k4.ph)  / 6.0f;
     o.pr  = s.pr  + h * (k1.pr  + 2.0f * (k2.pr  + k3.pr)  + k4.pr)  / 6.0f;
     o.pth = s.pth + h * (k1.pth + 2.0f * (k2.pth + k3.pth) + k4.pth) / 6.0f;
+    o.t   = s.t   + h * (k1.t   + 2.0f * (k2.t   + k3.t)   + k4.t)   / 6.0f;
     return o;
+}
+
+// =====================================================================
+// POLARIZATION TRANSPORT.
+//
+// A light ray carries a polarization 4-vector w, parallel-transported along
+// the null geodesic:  dw^mu/dλ = -Gamma^mu_nu_alpha w^nu kdot^alpha, with
+// kdot^alpha the geodesic's tangent (for the traced ray, exactly its own
+// dx/dλ — affine, E = -1). The contraction with the connection is computed
+// from the metric and its PARTIAL DERIVATIVES only:
+//
+//   Gamma^mu_nu_a kdot^a = 1/2 g^{mu sigma} ( kdot^a d_nu g_{sigma a}
+//                                           + kdot^a d_a  g_{sigma nu}
+//                                           - kdot^a d_sigma g_{nu a} ).
+//
+// The KN metric is static and axisymmetric (d_t g = d_phi g = 0). That kills
+// the d_nu / d_sigma derivatives ONLY when nu or sigma is t or phi; for
+// nu or sigma in {r, theta} the t/phi momentum components kdot^t, kdot^phi
+// still couple in through d_r, d_theta of g_tt, g_tphi, g_phiphi (P/Q terms
+// in pol_rhs below), plus one r/theta cross term X. The full assembly is
+// spot-checked against known Schwarzschild Christoffels in the pol_rhs
+// comment, and every contraction is validated against a finite-difference
+// of the metric itself in the fp64 mirror (TEST 32), so an algebra slip
+// cannot survive.
+//
+// Only 5 covariant components (tt, tphi, phph, rr, thth) and their r/theta
+// partials enter. Everything below is exact closed-form Kerr-Newman algebra
+// (rs = 2M units: Delta = r^2 - r + a^2 + Q^2, Sigma = r^2 + a^2 cos^2 th,
+// m = 2Mr - Q^2 = r - Q^2). The fp64 mirror validates every contraction
+// against a finite-difference of the metric itself (TEST 32), so an algebra
+// slip cannot survive.
+// =====================================================================
+
+struct KNMetric {
+    // Covariant components and their r/theta partials (phi/t vanish).
+    float gtt, gtphi, gphph, grr, gthth;
+    float dr_gtt, dr_gtphi, dr_gphph, dr_grr, dr_gthth;
+    float dth_gtt, dth_gtphi, dth_gphph, dth_grr, dth_gthth;
+    // Contravariant: g^tt, g^tphi, g^phph, g^rr, g^thth.
+    float gtt_u, gtphi_u, gphph_u, grr_u, gthth_u;
+    // ZAMO frame scalars (gphph is the covariant component above).
+    float alpha, omega;
+};
+
+static inline KNMetric kn_metric(float r, float c, float s, float a, float a2, float Q2) {
+    // c = cos(th), s = sin(th) (s guarded > 0 by the caller's pole guard).
+    float s2 = s * s;
+    float Sigma = r * r + a2 * c * c;
+    float Delta = r * r - r + a2 + Q2;
+    float m     = r - Q2;                       // 2Mr - Q^2 in rs units
+    float sc    = s * c;                        // sin(th)cos(th)
+    float F     = (r * r + a2) * (r * r + a2) - a2 * Delta * s2;   // A
+
+    KNMetric g;
+    g.gtt   = -(1.0f - m / Sigma);
+    g.gtphi = -a * m * s2 / Sigma;
+    g.gphph = F * s2 / Sigma;
+    g.grr   = Sigma / Delta;
+    g.gthth = Sigma;
+
+    float Sigma_r = 2.0f * r;
+    float Sigma_th = -2.0f * a2 * sc;
+    float Delta_r = 2.0f * r - 1.0f;
+
+    g.dr_gtt = 1.0f / Sigma - m * Sigma_r / (Sigma * Sigma);
+    g.dth_gtt = -m * Sigma_th / (Sigma * Sigma);
+    g.dr_gtphi = -a * s2 / Sigma + a * m * s2 * Sigma_r / (Sigma * Sigma);
+    g.dth_gtphi = -a * m * 2.0f * sc * (Sigma + a2 * s2) / (Sigma * Sigma);
+    float F_r = 4.0f * r * (r * r + a2) - a2 * Delta_r * s2;
+    float F_th = -2.0f * a2 * Delta * sc;
+    g.dr_gphph = s2 * (F_r * Sigma - F * Sigma_r) / (Sigma * Sigma);
+    // d/dth (F s2 / Sigma) = [ (F_th s2 + 2 F sc) Sigma - F s2 Sigma_th ] / Sigma^2
+    g.dth_gphph = ((F_th * s2 + 2.0f * F * sc) * Sigma - F * s2 * Sigma_th) / (Sigma * Sigma);
+    g.dr_grr = (Sigma_r * Delta - Sigma * Delta_r) / (Delta * Delta);
+    g.dth_grr = Sigma_th / Delta;
+    g.dr_gthth = Sigma_r;
+    g.dth_gthth = Sigma_th;
+
+    // Inverse metric (block-diagonal in (t,phi) x (r,th)).
+    g.gtt_u   = -F / (Sigma * Delta);
+    g.gtphi_u = -a * m / (Sigma * Delta);
+    g.gphph_u = (Delta - a2 * s2) / (Sigma * Delta * s2);
+    g.grr_u   = Delta / Sigma;
+    g.gthth_u = 1.0f / Sigma;
+
+    g.alpha  = sqrt(max(Sigma * Delta / F, 1e-30f));     // lapse = 1/sqrt(-g^tt) = sqrt(Sigma*Delta/A)
+    g.omega  = -g.gtphi / g.gphph;                       // frame-drag rate
+    return g;
+}
+
+// Transport RHS: slope of the BL-contravariant polarization vector w at a
+// geodesic state with tangent kdot (the state's own dx/dlambda).
+//
+// General TWO-SLOT contraction (w and kdot are different vectors):
+//   Gamma^mu_{nu alpha} w^nu kdot^alpha =
+//     1/2 g^{mu sigma} ( w^nu kdot^a d_nu  g_{sigma a}
+//                      + w^nu kdot^a d_a   g_{sigma nu}
+//                      - w^nu kdot^a d_sigma g_{nu a} ).
+// w rides the nu slot, kdot the alpha slot; the first two terms have the
+// DERIVATIVE index carried by w and kdot respectively, so they merge only
+// when w == kdot. The static/axisymmetric collapse (d_t g = d_phi g = 0)
+// kills the d_nu and d_sigma derivatives only when nu/sigma is t or phi;
+// for nu or sigma in {r, theta} the t/phi momentum components still couple
+// in through d_r, d_theta of g_tt, g_tphi, g_phiphi. Dropping those terms
+// would be correct only for kdot^t = kdot^phi = 0, which no photon
+// satisfies.
+// Spot-check (Schwarzschild, a = Q = 0): Gamma^r_tt k^t = +1/2 g^rr k^t/r^2
+// (this assembly: -1/2 g^rr k^t dr_gtt, dr_gtt = -1/r^2 — match);
+// Gamma^th_rth k^th = k^th/r (this assembly: -1/2 g^thth k^th dr_gthth,
+// dr_gthth = 2r — match); Gamma^r_thth k^th = -(r-1) k^th (this assembly:
+// 1/2 g^rr (-k^th dr_gthth) — match).
+static inline float4 pol_rhs(GeoState s, float4 w, float4 kdot,
+                             float a, float a2, float Q2) {
+    float c = cos(s.th), sn = sin(s.th);
+    float sn_g = (sn >= 0.0f) ? max(sn, 1e-4f) : min(sn, -1e-4f);
+    KNMetric g = kn_metric(s.r, c, sn_g, a, a2, Q2);
+
+    float ktt = kdot.x, ktr = kdot.y, kth = kdot.z, ktp = kdot.w;
+    float wtt = w.x,    wtr = w.y,    wth = w.z,    wtp = w.w;
+
+    // General TWO-SLOT contraction  Gamma^mu_{nu alpha} w^nu kdot^alpha
+    //   = 1/2 g^{mu sigma} [ A(sigma) + B(sigma) - C(sigma) ],
+    //   A(sigma) = w^r  (k^a d_r  g_{sigma a}) + w^th (k^a d_th g_{sigma a})
+    //   B(sigma) = k^r  (w^a d_r  g_{sigma a}) + k^th (w^a d_th g_{sigma a})
+    //   C(sigma) = w^nu k^a d_sigma g_{nu a}          (d_t = d_phi = 0)
+    // w rides the nu slot, kdot the alpha slot; A has w in the DERIVATIVE
+    // index, B has k there, so the two do not merge except when w == k.
+    // For w == kdot this reduces EXACTLY to the older w=k assembly (A+B
+    // doubles the directional-derivative terms, C is unchanged) that TEST 32
+    // validates against the brute-force connection; the general form adds
+    // only the w/k cross structure that parallel transport (w != k) needs.
+    // k-weighted directional derivatives (A slot, k in the derivative):
+    float Pt = ktt * g.dr_gtt   + ktp * g.dr_gtphi;    // sigma = t
+    float Pf = ktt * g.dr_gtphi + ktp * g.dr_gphph;    // sigma = phi
+    float Qt = ktt * g.dth_gtt   + ktp * g.dth_gtphi;  // sigma = t, d_th
+    float Qf = ktt * g.dth_gtphi + ktp * g.dth_gphph;  // sigma = phi, d_th
+    // w-weighted directional derivatives (B slot, w in the derivative):
+    float wAt = wtt * g.dr_gtt   + wtp * g.dr_gtphi;
+    float wAf = wtt * g.dr_gtphi + wtp * g.dr_gphph;
+    float wQt = wtt * g.dth_gtt   + wtp * g.dth_gtphi;
+    float wQf = wtt * g.dth_gtphi + wtp * g.dth_gphph;
+    // r/theta rows: only the diagonal components carry r/theta partials
+    // (g_rtheta = 0 in Boyer-Lindquist).
+    float A_r = ktr * (wtr * g.dr_grr)   + ktr * (wth * g.dth_grr);
+    float A_h = wtr * (kth * g.dr_gthth) + wth * (kth * g.dth_gthth);
+    float B_r = ktr * (wtr * g.dr_grr)   + kth * (wtr * g.dth_grr);
+    float B_h = ktr * (wth * g.dr_gthth) + kth * (wth * g.dth_gthth);
+    float C_r = wtt * ktt * g.dr_gtt + (wtt * ktp + wtp * ktt) * g.dr_gtphi
+              + wtp * ktp * g.dr_gphph + wtr * ktr * g.dr_grr
+              + wth * kth * g.dr_gthth;
+    float C_h = wtt * ktt * g.dth_gtt + (wtt * ktp + wtp * ktt) * g.dth_gtphi
+              + wtp * ktp * g.dth_gphph + wtr * ktr * g.dth_grr
+              + wth * kth * g.dth_gthth;
+    // sigma-summed brackets: S_t/S_f have no C (d_t = d_phi = 0).
+    float S_t = wtr * Pt + wth * Qt + ktr * wAt + kth * wQt;
+    float S_f = wtr * Pf + wth * Qf + ktr * wAf + kth * wQf;
+    float S_r = A_r + B_r - C_r;
+    float S_h = A_h + B_h - C_h;
+
+    // dw^mu/dlambda = -Gamma^mu_{nu alpha} kdot^alpha w^nu.
+    return -0.5f * float4(
+        g.gtt_u   * S_t + g.gtphi_u * S_f,     // mu = t
+        g.grr_u   * S_r,                        // mu = r
+        g.gthth_u * S_h,                        // mu = theta
+        g.gtphi_u * S_t + g.gphph_u * S_f);     // mu = phi
+}
+
+// Combined geodesic + polarization RK4 step: returns the advanced state and
+// advances w through the SAME stage states/tangents (the transport ODE is
+// coupled to the geodesic's position and velocity at every RK4 stage).
+// do_pol=false skips ONLY the w arithmetic (the geodesic statements are
+// textually identical to kerr_rk4's). This is a neutrality requirement, not
+// a convenience: measured on Apple GPU, running the standard render through
+// kerr_rk4 while the polarization render runs kerr_rk4_pol produced
+// ULP-level state divergence between the two code paths (different codegen
+// for the same expression trees under MTLMathModeRelaxed), which the aliased
+// corner starfield then amplified into a fully different background —
+// BH_POL=1 visibly re-rolled the sky of a BH_POL=0 render despite the
+// transport being mathematically a pure side channel. One function = one
+// codegen = bitwise-identical states for both modes.
+static inline GeoState kerr_rk4_pol(GeoState s, thread float4& w, float h, KerrConst k,
+                                    bool do_pol) {
+    GeoState k1 = kerr_rhs(s, k);
+    float4 v1 = float4(k1.t, k1.r, k1.th, k1.ph);
+    float4 w1 = float4(0.0f);
+    if (do_pol) w1 = pol_rhs(s, w, v1, k.a, k.a2, k.Q2);
+
+    GeoState s2 = geo_add(s, k1, 0.5f * h);
+    GeoState k2 = kerr_rhs(s2, k);
+    float4 v2 = float4(k2.t, k2.r, k2.th, k2.ph);
+    float4 w2 = float4(0.0f);
+    if (do_pol) w2 = pol_rhs(s2, w + 0.5f * h * w1, v2, k.a, k.a2, k.Q2);
+
+    GeoState s3 = geo_add(s, k2, 0.5f * h);
+    GeoState k3 = kerr_rhs(s3, k);
+    float4 v3 = float4(k3.t, k3.r, k3.th, k3.ph);
+    float4 w3 = float4(0.0f);
+    if (do_pol) w3 = pol_rhs(s3, w + 0.5f * h * w2, v3, k.a, k.a2, k.Q2);
+
+    GeoState s4 = geo_add(s, k3, h);
+    GeoState k4 = kerr_rhs(s4, k);
+    float4 v4 = float4(k4.t, k4.r, k4.th, k4.ph);
+    float4 w4 = float4(0.0f);
+    if (do_pol) w4 = pol_rhs(s4, w + h * w3, v4, k.a, k.a2, k.Q2);
+
+    // Geodesic update (identical arithmetic to kerr_rk4), then the
+    // polarization RK4 update with the same h.
+    s.r   += h * (k1.r   + 2.0f * (k2.r   + k3.r)   + k4.r)   / 6.0f;
+    s.th  += h * (k1.th  + 2.0f * (k2.th  + k3.th)  + k4.th)  / 6.0f;
+    s.ph  += h * (k1.ph  + 2.0f * (k2.ph  + k3.ph)  + k4.ph)  / 6.0f;
+    s.pr  += h * (k1.pr  + 2.0f * (k2.pr  + k3.pr)  + k4.pr)  / 6.0f;
+    s.pth += h * (k1.pth + 2.0f * (k2.pth + k3.pth) + k4.pth) / 6.0f;
+    s.t   += h * (k1.t   + 2.0f * (k2.t   + k3.t)   + k4.t)   / 6.0f;
+    w += h * (w1 + 2.0f * (w2 + w3) + w4) / 6.0f;
+    return s;
+}
+
+// Orthogonalize w against the photon momentum's SPATIAL direction (algebraic
+// invariant drift control, same philosophy as the MP tracer's |xdot| = E
+// re-projection): w_perp = w - (w·q / q·q) q, with q the T=0-SLICE part of
+// the tangent, q = (0, dr, dth, dphi).
+// BOTH w and kdot arrive as CONTRAVARIANT BL components (w^mu, dx^mu/dlam),
+// so the contractions use the COVARIANT metric g_{mu nu}.
+// WHY NOT THE FULL NULL TANGENT: k = (dt, dr, dth, dphi) is null, so g(k,k)
+// cancels to the fp floor (~1e-7 of the term scale in fp32) and the textbook
+// Gram-Schmidt coefficient w·k/k·k divides the drift by NOISE. Whenever the
+// gauge component w·k grows to a genuine value (thousands of accumulated
+// fp32 transport steps do exactly that), corr saturates its clamp and the
+// correction w - corr*k INJECTS ~2*corr*(w·k) into the norm — the fp64
+// mirror (TEST 33 Case E) measured wn2 swinging NEGATIVE and |w| growing
+// linearly, the renormalization declining, and the sky-plane projection
+// NaN-ing through huge-minus-huge cancellation: the very disk-blacking
+// failure the covariant-form revision was written to fix.
+// WHY THE SPATIAL PROJECTION IS THE RIGHT INVARIANT: the observable is
+// zamo_decompose(w).yzw projected orthogonal to the local ray direction
+// (pol_stokes). The local spatial triple of q is exactly |k_s| * n_hat with
+// n_hat the unit local ray direction and k_s = sqrt(g(q,q)) — so
+//   w - (w·q / q·q) q   ==   remove (w_hat · n_hat) n_hat from the local
+//                            spatial triple,
+// the exact Gram-Schmidt the sky-plane projection implies, with a
+// denominator g(q,q) = grr*dr^2 + gthth*dth^2 + gphph*dphi^2 that is a PURE
+// POSITIVE SUM: q^t = 0 kills every g_t. cross term, so there is no
+// cancellation, no noise floor, and no clamp in any regime. corr is bounded
+// by the local magnitudes themselves (Cauchy-Schwarz), the projection only
+// ever SHRINKS the local spatial magnitude, and the projected observable is
+// mathematically identical to what the null-tangent form was reaching for.
+static inline float4 pol_reproject(float4 w, float4 kdot, KNMetric g) {
+    float qq  = g.grr   * kdot.y * kdot.y
+              + g.gthth * kdot.z * kdot.z
+              + g.gphph * kdot.w * kdot.w;
+    float wq  = g.grr   * w.y * kdot.y
+              + g.gthth * w.z * kdot.z
+              + g.gphph * w.w * kdot.w;
+    float corr = wq / max(qq, 1e-30f);
+    return w - corr * float4(0.0f, kdot.y, kdot.z, kdot.w);
+}
+
+// ZAMO-spatial BL 4-vector for a unit local direction (e_r, e_th, e_phi):
+// a spatial vector orthogonal to the ZAMO 4-velocity has w^t = 0 (the ZAMO
+// has zero angular velocity, so g_tphi + omega g_phiphi = 0 makes any
+// (0, w^r, w^th, w^phi) orthogonal to it), and unit norm sets the scale.
+static inline float4 zamo_spatial(float e_r, float e_th, float e_phi, KNMetric g) {
+    return float4(0.0f,
+                  e_r * sqrt(max(g.grr_u, 0.0f)),          // sqrt(Delta/Sigma)
+                  e_th * sqrt(max(g.gthth_u, 0.0f)),       // 1/sqrt(Sigma)
+                  e_phi * sqrt(max(g.gphph_u, 0.0f)));     // 1/sqrt(g_phiphi)
+}
+
+// Local ZAMO-frame components of a BL 4-vector w (signature -,+,:,+):
+//   e_i = w · leg_i  (spatial legs, both spacelike: contraction is +e_i),
+//   e_t = -w · u     (the component along the ZAMO 4-velocity u = (1/α)(∂_t + ω ∂_φ)).
+// The screen-polarization angle uses the spatial triple; e_t only tilts the
+// decomposition, not the orientation of the projected vector.
+static inline float4 zamo_decompose(float4 w, KNMetric g) {
+    float u_t = 1.0f / max(g.alpha, 1e-12f);
+    float e_r  = w.y / sqrt(max(g.grr_u, 1e-30f));
+    float e_th = w.z / sqrt(max(g.gthth_u, 1e-30f));
+    float e_ph = w.w / sqrt(max(g.gphph_u, 1e-30f));
+    float wu = u_t * (g.gtt * w.x + g.gtphi * w.w)
+             + u_t * g.omega * (g.gtphi * w.x + g.gphph * w.w);
+    return float4(-wu, e_r, e_th, e_ph);   // (e_t, e_rhat, e_thhat, e_phhat)
+}
+
+// Local ZAMO spatial direction of the traced tangent, normalized, in
+// (r̂, θ̂, φ̂) components: p^(i) = dx^i √g_ii (the covariant-basis projection
+// k·leg_i). Only the DIRECTION is meaningful here; a global sign flip of the
+// tangent leaves every downstream Stokes term invariant (the E-vector is
+// built from the same n, and a n-flip shifts δ by π, hence 2δ by 2π).
+static inline float3 tangent_local(GeoState d, KNMetric g) {
+    float3 p = float3(d.r * sqrt(max(g.grr, 1e-12f)),
+                      d.th * sqrt(max(g.gthth, 1e-12f)),
+                      d.ph * sqrt(max(g.gphph, 1e-12f)));
+    return p / max(length(p), 1e-9f);
+}
+
+// Sky-plane polarization angle at an emission event, as (cos 2δ, sin 2δ).
+// Emission model: toroidally-dominated magnetic field (the synchrotron
+// picture for an accretion flow) — E ∥ n̂ × φ̂ in the local ZAMO frame,
+// perpendicular to both the ray and the toroidal field. δ is the angle from
+// the transported reference's sky-plane projection to E, measured about n̂.
+// The reference (w) is orthogonal to the photon 4-momentum by transport, so
+// its ZAMO spatial part already lies in the sky plane up to fp drift; the
+// explicit projection removes the drift. Returns (0,0) — unpolarized — if
+// the geometry degenerates (ray parallel to φ̂, or reference collapse).
+static inline float2 pol_stokes(float3 n, float3 e_ref_sp) {
+    float3 e_emit = cross(n, float3(0.0f, 0.0f, 1.0f));   // n̂ × φ̂
+    float le = length(e_emit);
+    if (le < 1e-4f) return float2(0.0f, 0.0f);
+    e_emit /= le;
+    float3 e_rp = e_ref_sp - dot(e_ref_sp, n) * n;
+    float lr = length(e_rp);
+    if (lr < 1e-4f) return float2(0.0f, 0.0f);
+    e_rp /= lr;
+    float dc = dot(e_emit, e_rp);
+    float sc = dot(cross(e_emit, e_rp), n);
+    float den = dc * dc + sc * sc;
+    return float2((dc * dc - sc * sc) / den, 2.0f * dc * sc / den);
 }
 
 // BL (r, th, ph) -> BH-local Cartesian (rs units), y = spin axis.
@@ -303,6 +774,11 @@ static float3 disk_surface_emission(
     constant SystemUniforms& sys,
     float r_in,
     float r_out,
+    float D_obs,              // observer Doppler factor nu_obs/nu_ZAMO (per-ray
+                              // constant; 1 for the static camera). Folds into
+                              // the SAME g: T_obs = g_total T and the g^4
+                              // boost then carry the observer's Doppler and
+                              // searchlight physics with no further changes.
     thread float& g_out)
 {
     float r_ratio = r_in / rh;
@@ -325,7 +801,7 @@ static float3 disk_surface_emission(
     float U_denom  = -gtt_eq - 2.0f * gtphi_eq * Omega - gphph_eq * Omega * Omega;
     if (U_denom <= 1e-6f) { g_out = 1.0f; return float3(0.0f); }  // spacelike orbit: no emitter
     float Ut       = rsqrt(U_denom);
-    float g        = 1.0f / max(Ut * (1.0f - Omega * kerr.L_arr), 1e-3f);
+    float g        = D_obs / max(Ut * (1.0f - Omega * kerr.L_arr), 1e-3f);
     g_out = g;
 
     float T_emit = sys.disk_temp * pow(max(Fn, 1e-6f), 0.25f);
@@ -523,6 +999,7 @@ struct MPResult {
     int    fate;        // 1 captured, 2 escaped, 0 budget exhausted (trapped)
     int    hole;        // which hole absorbed the ray
     int    crossings;   // equatorial-plane crossings (proxy for winding order)
+    float  delay;       // accumulated light-travel time ∫U²dλ (time-delay lens)
     float3 exit_dir;
     float3 emis;        // accumulated decorative glow
 };
@@ -530,7 +1007,7 @@ struct MPResult {
 static MPResult trace_mp(float3 ro, float3 rd, constant SystemUniforms& sys) {
     MPResult res;
     res.fate = 0; res.hole = 0; res.crossings = 0;
-    res.exit_dir = rd; res.emis = float3(0.0f);
+    res.exit_dir = rd; res.emis = float3(0.0f); res.delay = 0.0f;
 
     const float E = 1.0f;                       // xdot = n gives E = 1 exactly
     MPState s; s.p = ro; s.v = rd;
@@ -541,42 +1018,161 @@ static MPResult trace_mp(float3 ro, float3 rd, constant SystemUniforms& sys) {
     float r_stop = 0.02f * max(min(sys.mp_m1, sys.mp_m2), 1e-3f);
     float prev_y = s.p.y;
 
-    for (int i = 0; i < 1500; i++) {
+    // ----- Error-controlled integration: Dormand-Prince 5(4), FSAL. -----
+    //
+    // The binary is a chaotic scatterer: neighbouring rays separate
+    // exponentially, so ANY fixed-step heuristic either wastes work in the
+    // smooth regions or quietly loses accuracy in the whirl — and the
+    // capture-basin boundary (the fractal eyebrow structure this tracer
+    // exists to show) is exactly where the error lands. The heuristic
+    //     h = min(0.03·E/|a|, 0.10·r_min/E)
+    // was an open-loop PROXY for error (bending per step, horizon approach);
+    // it cannot see what error actually accumulated. The embedded pair can:
+    // every attempt carries its own 4th-order error estimate, the step is
+    // accepted only when that estimate is inside the tolerance, and the next
+    // step size follows from the measured error — closed-loop control, the
+    // same mechanism the pixel-convergence rule uses at the image level.
+    //
+    // Why a 5th-order pair and not a tighter 4th: per accepted step the
+    // local error scales ~h^6 vs RK4's h^5, so at EQUAL accuracy the
+    // controller runs LARGER steps — fewer steps, less budget exhaustion
+    // in the whirl (the documented ~1-2% fate-0 artifact), even though each
+    // step costs 6 evaluations instead of 4. The eval budget below is
+    // comparable to the old 1500 x 4.
+    //
+    // Divergence is acceptable here: the loop already exits at different
+    // iterations per ray (fates differ); adaptive steps only widen what
+    // exists. Determinism is preserved the way it always is in this file:
+    // the step sequence is a pure function of the inputs — no clocks.
+    //
+    // FSAL (first-same-as-last): the 7th stage is evaluated at the accepted
+    // solution point with the b5 weights, so it IS the next attempt's k1 —
+    // 6 fresh evaluations per attempt, not 7. After a REJECTION the state
+    // did not move, but the old k1 is still valid (k1 depends only on s) —
+    // so it is kept across rejections too. The one theoretical wrinkle: the
+    // |xdot|=E re-projection after acceptance perturbs v by O(local error),
+    // so the reused k1 belongs to the pre-projection state. That
+    // perturbation is below the per-step tolerance we already accept and
+    // keeps the light-cone drift from ever accumulating (the mirror asserts
+    // the drift with the projection DISABLED, so it cannot hide integrator
+    // error).
+    const float rtol = 1.0e-6f;
+    // Absolute error scale tied to GEOMETRY, not a fixed constant: within a
+    // step, position/direction errors only matter relative to the local
+    // curvature scale r_min. With atol_local = 1e-3·r_min the far field
+    // (r_min ~ camera distance) tolerates coarse steps and the 0.5 cap
+    // dominates exactly as the old heuristic did — no wasted work — while
+    // near a throat (r_min ~ 0.02·m) the scale collapses and the controller
+    // concentrates the budget in the whirl. One knob, rtol, governs
+    // everything the cap does not.
+    const float atol_geo = 1.0e-3f;
+    float h = 0.05f;                      // first guess; controller takes over
+    int   evals    = 0;
+    bool  have_k1  = false;
+    MPState k1; k1.p = float3(0.0f); k1.v = float3(0.0f);
+
+    // Dormand-Prince coefficients (a-rows), exact rationals in fp32.
+    const float A21 = 0.2f;
+    const float A31 = 0.075f,           A32 = 0.225f;
+    const float A41 = 0.9777777777777777f, A42 = -3.7333333333333334f, A43 = 3.5555555555555553f;
+    const float A51 = 2.9525995893019147f, A52 = -11.595793230144405f, A53 = 9.822892852293343f,  A54 = -0.29059259259259257f;
+    const float A61 = 2.8462752525668204f, A62 = -10.751755562974953f, A63 = 8.90641677821265f,   A64 = 0.2784090909090909f, A65 = -0.27353134860761035f;
+    const float B1  = 0.09114583333333333f, B3 = 0.44923629838898813f, B4 = 0.6510416666666666f,  B5 = -0.32237617958672596f, B6 = 0.13095238095238096f;
+    // Embedded-error weights (b5 - b4hat), exact rationals:
+    const float E1  = 0.001232638888888889f, E3 = -0.004253536151559158f, E4 = 0.036979166666666664f,
+                E5  = -0.050861797061671705f, E6 = 0.041904761904761905f,  E7 = -0.025f;
+
+    for (int att = 0; att < 1200 && evals < 7200; att++) {
         MPField f = mp_field(s.p, sys);
         if (f.r_min < r_stop) { res.fate = 1; res.hole = f.nearest; break; }
         float R = length(s.p);
         if (R > r_esc && dot(s.p, s.v) > 0.0f) { res.fate = 2; break; }
 
-        // Step control: bound both the bending per step and the approach to
-        // the nearest hole, where |grad U| ~ m/r^2 diverges.
-        MPState d = mp_rhs(s, E, sys);
-        float amag = length(d.v) + 1e-20f;
-        float h = min(0.03f * E / amag, 0.10f * f.r_min / E);
-        h = clamp(h, 1e-5f, 0.5f);
+        // Geometry stays the boss of the MAXIMUM step: never straddle more
+        // than ~10% of the distance to the nearest throat-scale radius
+        // (|grad U| ~ m/r^2 diverges there). Error control sets the size
+        // INSIDE that cap; the old 0.03·E/|a| accuracy proxy is gone — the
+        // controller measures the real thing.
+        if (!have_k1) { k1 = mp_rhs(s, E, sys); evals++; }
+        float h_cap = clamp(0.10f * f.r_min / E, 1e-6f, 0.5f);
+        h = clamp(h, 1e-6f, h_cap);
 
-        MPState k1 = mp_rhs(s, E, sys);
-        MPState s2; s2.p = s.p + 0.5f * h * k1.p; s2.v = s.v + 0.5f * h * k1.v;
+        float ha = h * A21;
+        MPState s2; s2.p = s.p + ha * k1.p; s2.v = s.v + ha * k1.v;
         MPState k2 = mp_rhs(s2, E, sys);
-        MPState s3; s3.p = s.p + 0.5f * h * k2.p; s3.v = s.v + 0.5f * h * k2.v;
+        MPState s3; s3.p = s.p + h * (A31 * k1.p + A32 * k2.p);
+        s3.v = s.v + h * (A31 * k1.v + A32 * k2.v);
         MPState k3 = mp_rhs(s3, E, sys);
-        MPState s4; s4.p = s.p + h * k3.p; s4.v = s.v + h * k3.v;
+        MPState s4; s4.p = s.p + h * (A41 * k1.p + A42 * k2.p + A43 * k3.p);
+        s4.v = s.v + h * (A41 * k1.v + A42 * k2.v + A43 * k3.v);
         MPState k4 = mp_rhs(s4, E, sys);
-        s.p += h * (k1.p + 2.0f * k2.p + 2.0f * k3.p + k4.p) / 6.0f;
-        s.v += h * (k1.v + 2.0f * k2.v + 2.0f * k3.v + k4.v) / 6.0f;
+        MPState s5; s5.p = s.p + h * (A51 * k1.p + A52 * k2.p + A53 * k3.p + A54 * k4.p);
+        s5.v = s.v + h * (A51 * k1.v + A52 * k2.v + A53 * k3.v + A54 * k4.v);
+        MPState k5 = mp_rhs(s5, E, sys);
+        MPState s6; s6.p = s.p + h * (A61 * k1.p + A62 * k2.p + A63 * k3.p + A64 * k4.p + A65 * k5.p);
+        s6.v = s.v + h * (A61 * k1.v + A62 * k2.v + A63 * k3.v + A64 * k4.v + A65 * k5.v);
+        MPState k6 = mp_rhs(s6, E, sys);
+        // k7 stage = accepted solution point (FSAL: this IS the next k1).
+        MPState s7; s7.p = s.p + h * (B1 * k1.p + B3 * k3.p + B4 * k4.p + B5 * k5.p + B6 * k6.p);
+        s7.v = s.v + h * (B1 * k1.v + B3 * k3.v + B4 * k4.v + B5 * k5.v + B6 * k6.v);
+        MPState k7 = mp_rhs(s7, E, sys);
+        evals += 6;
 
-        // |xdot| = E is an exact algebraic invariant of the null condition;
-        // re-project so round-off cannot drift the ray off the light cone
-        // over the long chaotic orbits between the holes. (The Python mirror
-        // leaves it free and asserts the drift instead, so the projection
-        // cannot hide integrator error.)
-        s.v *= E / max(length(s.v), 1e-12f);
+        // ---- embedded error estimate: e = h * sum((b5-b4)_i k_i) ----
+        float3 ep = h * (E1 * k1.p + E3 * k3.p + E4 * k4.p + E5 * k5.p + E6 * k6.p + E7 * k7.p);
+        float3 ev = h * (E1 * k1.v + E3 * k3.v + E4 * k4.v + E5 * k5.v + E6 * k6.v + E7 * k7.v);
+        // Componentwise relative RMS against the SOLUTION scale (the scale
+        // the error would actually corrupt): near the throat p is small, so
+        // a relative measure there automatically shrinks h — this is what
+        // concentrates the budget in the whirl.
+        float3 p_sol = s7.p, v_sol = s7.v;
+        // (no float6 in MSL: accumulate the normalized squares directly)
+        float acc = 0.0f;
+        {
+            float atol = atol_geo * f.r_min;
+            float2 sc;
+            float sz;
+            sc = float2(atol + rtol * max(abs(p_sol.x), abs(s.p.x)),
+                        atol + rtol * max(abs(p_sol.y), abs(s.p.y)));
+            acc += (ep.x * ep.x) / (sc.x * sc.x) + (ep.y * ep.y) / (sc.y * sc.y);
+            sz = atol + rtol * max(abs(p_sol.z), abs(s.p.z));
+            acc += (ep.z * ep.z) / (sz * sz);
+            sc = float2(atol + rtol * max(abs(v_sol.x), abs(s.v.x)),
+                        atol + rtol * max(abs(v_sol.y), abs(s.v.y)));
+            acc += (ev.x * ev.x) / (sc.x * sc.x) + (ev.y * ev.y) / (sc.y * sc.y);
+            sz = atol + rtol * max(abs(v_sol.z), abs(s.v.z));
+            acc += (ev.z * ev.z) / (sz * sz);
+        }
+        float err = sqrt(acc / 6.0f);
 
-        if (prev_y * s.p.y < 0.0f) res.crossings++;
-        prev_y = s.p.y;
+        // Standard step controller, clamped: growth/decay from the MEASURED
+        // error, order p+1 = 5 for the accepted step.
+        float fac = 0.9f * pow(max(err, 1e-10f), -0.2f);
+        fac = clamp(fac, 0.2f, 6.0f);
 
-        if (sys.mp_glow > 0.0f) {
-            float glow = sys.mp_glow * 0.0015f / max(f.r_min * f.r_min, 1e-4f);
-            res.emis += float3(0.35f, 0.55f, 1.0f) * min(glow * h, 0.05f);
+        if (err <= 1.0f || h <= 1e-6f) {
+            // ACCEPT.
+            s.p = p_sol; s.v = v_sol;
+            // Light-travel time (time-delay lens): tdot = E·U² along the
+            // traced spatial path; the reversed traversal has the same
+            // flight time as the arriving photon: delay = ∫U²dλ. Accumulated
+            // on ACCEPTED steps only — a rejected attempt moved nothing.
+            res.delay += h * f.U * f.U;
+            if (prev_y * s.p.y < 0.0f) res.crossings++;
+            prev_y = s.p.y;
+            // |xdot| = E is an exact algebraic invariant of the null
+            // condition; re-project so round-off cannot drift the ray off
+            // the light cone over the long chaotic orbits between the holes.
+            s.v *= E / max(length(s.v), 1e-12f);
+            if (sys.mp_glow > 0.0f) {
+                float glow = sys.mp_glow * 0.0015f / max(f.r_min * f.r_min, 1e-4f);
+                res.emis += float3(0.35f, 0.55f, 1.0f) * min(glow * h, 0.05f);
+            }
+            h *= fac;                       // grow into the smooth regions
+            have_k1 = true;                 // k7 is the next k1 (FSAL)
+        } else {
+            h *= min(fac, 1.0f);            // shrink; never grow on a reject
+            have_k1 = true;                 // k1 depends only on s — still valid
         }
     }
     res.exit_dir = normalize(s.v);
@@ -796,16 +1392,24 @@ static int analytic_crossings(float a, float Qc, float lam, float eta,
     return nout;
 }
 
-kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
-                     texture2d<float, access::read> statsTex [[texture(1)]],
-                     texture2d<float, access::read> accumTex [[texture(2)]],
-                     constant CameraData& cam [[buffer(0)]],
-                     const device SimObject* objs [[buffer(1)]],
-                     constant ObjectsUniform& u_obj [[buffer(2)]],
-                     constant SystemUniforms& sys [[buffer(3)]],
-                     uint2 pix [[thread_position_in_grid]]) {
+static inline bool all_is_finite3(float3 v) {
+    return !(isnan(v.x)||isnan(v.y)||isnan(v.z)||isinf(v.x)||isinf(v.y)||isinf(v.z));
+}
+
+// --- PER-PIXEL SHADE ---
+// Return contract: rgb + alpha 1.0 = write; alpha 0.0 = refine-converged
+// skip (pixel keeps its accumulated texture content, nothing is written).
+static float4 shade_pixel(uint2 pix,
+                          texture2d<float, access::write> out,
+                          texture2d<float, access::read> statsTex,
+                          texture2d<float, access::read> accumTex,
+                          constant CameraData& cam,
+                          const device SimObject* objs,
+                          constant ObjectsUniform& u_obj,
+                          constant SystemUniforms& sys)
+{
     uint w = out.get_width(); uint h = out.get_height();
-    if (pix.x >= w || pix.y >= h) return;
+    if (pix.x >= w || pix.y >= h) return float4(0.0f);
 
     // Refine pass: converged pixels cost one texture read instead of a full
     // geodesic trace. Boundary pixels cluster on curves, so most threadgroups
@@ -813,7 +1417,7 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     // lane, which is the price of avoiding an indirect-dispatch compaction.
     if (sys.accum_mode == ACCUM_REFINE) {
         float2 stats = statsTex.read(pix).xy;
-        if (pixel_converged(stats, luma709(accumTex.read(pix).rgb), sys.refine_tol)) return;
+        if (pixel_converged(stats, luma709(accumTex.read(pix).rgb), sys.refine_tol)) return float4(0.0f);
     }
 
     // Subpixel jitter (Halton, from the host): with temporal accumulation this
@@ -835,11 +1439,11 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         // theta, then latitude; pixels outside the ellipse are not on the sky.
         float X = 2.0f * px / float(w) - 1.0f;
         float Y = 1.0f - 2.0f * py / float(h);
-        if (X * X + Y * Y > 1.0f) { out.write(float4(0.0f, 0.0f, 0.0f, 1.0f), pix); return; }
+        if (X * X + Y * Y > 1.0f) { return float4(0.0f, 0.0f, 0.0f, 1.0f); }
         float th = asin(clamp(Y, -1.0f, 1.0f));
         float lat = asin(clamp((2.0f * th + sin(2.0f * th)) / 3.14159265f, -1.0f, 1.0f));
         float lon = 3.14159265f * X / max(cos(th), 1e-6f);
-        if (abs(lon) > 3.14159265f) { out.write(float4(0.0f, 0.0f, 0.0f, 1.0f), pix); return; }
+        if (abs(lon) > 3.14159265f) { return float4(0.0f, 0.0f, 0.0f, 1.0f); }
         float cl = cos(lat);
         rd = normalize(cl * cos(lon) * F + cl * sin(lon) * Rt + sin(lat) * Up);
     } else {
@@ -849,11 +1453,95 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     }
     float3 ro = cam.camPos.xyz;
 
-    if (u_obj.bh_index < 0 || u_obj.bh_index >= u_obj.count) return;
+    if (u_obj.bh_index < 0 || u_obj.bh_index >= u_obj.count) return float4(0.0f);
     const device SimObject* bh = &objs[u_obj.bh_index];
     float rs = bh->posRadius.w;
     float3 bhPos = bh->posRadius.xyz;
     float3 ro_bh = (ro - bhPos) / rs;
+
+    // ----- Camera Cartesian -> Boyer-Lindquist (SHARED by both spacetimes).
+    // The observer-motion block below needs the BL hats to reconstruct the
+    // host's spherical-component velocity into a world-Cartesian vector, and
+    // the Kerr path needs them for the tetrad; ro_bh is the same in either
+    // spacetime, so compute once here.
+    float r_obs       = length(ro_bh);
+    float cos_th_obs  = clamp(ro_bh.y / r_obs, -1.0f, 1.0f);
+    float sin_th_obs  = sqrt(max(1.0f - cos_th_obs * cos_th_obs, 1e-9f));
+    float phi_obs     = atan2(ro_bh.z, ro_bh.x);
+    float sin_ph_obs  = sin(phi_obs);
+    float cos_ph_obs  = cos(phi_obs);
+
+    float3 r_hat, th_hat, ph_hat;
+    bl_basis(sin_th_obs, cos_th_obs, sin_ph_obs, cos_ph_obs, r_hat, th_hat, ph_hat);
+
+    // rd MUST be a unit 3-vector before anything consumes it as a direction:
+    // the ZAMO tetrad map k_(a) -> p_mu is linear, so p = E_loc * T(n) is
+    // null IFF |n| = 1. A non-unit rd launches a timelike/spacelike
+    // "geodesic" — the momentum RHS is exact only on the null constraint
+    // surface H = 0 (the dropped d(1/Sigma) curvature terms are proportional
+    // to H and vanish there).
+    rd = normalize(rd);
+
+    // ----- Relativistic observer motion (camera-plane operations). -----
+    // Shared by BOTH spacetimes: the MP binary branch below consumes the
+    // aberrated launch direction and the same per-ray D_obs as the Kerr path
+    // (the operations are local and flat — they know nothing about which
+    // metric the ray is about to feel). The camera may move relative to the
+    // local ZAMO with velocity
+    // beta = (beta_r, beta_th, beta_phi) in LOCAL ZAMO-frame components.
+    // Two exact local-flatness operations turn that into observables:
+    //
+    // 1. ABERRATION of the launch direction. The screen direction rd is the
+    //    scene-ward view direction in the OBSERVER's local frame (the camera
+    //    basis is attached to the moving observer; the observer's spatial
+    //    axes are the ZAMO axes boosted — shared as directions). The same
+    //    photon's view direction in the ZAMO frame follows from the SR
+    //    aberration of the photon momentum, inverted:
+    //      d_zamo = [ (d_par - beta) + d_perp/gamma ] / (1 - beta·d_obs)
+    //    (∥/⊥ split about the boost axis). Moving TOWARD the scene shifts
+    //    everything toward the forward direction (the searchlight effect
+    //    emerges as the image-space consequence).
+    //
+    // 2. The OBSERVER DOPPLER factor, carried as a per-ray constant:
+    //      D_obs = nu_obs / nu_ZAMO = gamma (1 + beta · d_launch)
+    //    (the physical photon propagates along -d_launch, so this is the
+    //    standard gamma(1 - beta·n_ph); EQUIVALENCE PRINCIPLE: the relation
+    //    is local and holds exactly at a curved-worldline point). Every
+    //    emitter g-factor below is nu_ZAMO/nu_emit, so
+    //      g_total = D_obs * g_old
+    //    is the full covariant answer: -k·u_obs / -k·u_em factors exactly
+    //    into the camera-plane ratio times the emitter ratio, because both
+    //    contractions use the SAME camera-plane photon momentum k_mu
+    //    (E = -1 normalization). One multiply per emitter site — no
+    //    per-emission-point changes. TEST 34 pins the flat-space limits and
+    //    the covariant/local agreement at frame-dragging points.
+    //
+    // FRAME NOTE (a real Loop-3 defect, fixed here): the host ships the
+    // velocity as SPHERICAL components (br, bth, bphi) of the local ZAMO
+    // frame; rd is WORLD-CARTESIAN. Dotting the raw triple with rd is only
+    // frame-correct where the BL hats coincide with the Cartesian axes
+    // (equatorial +x camera) — at any other azimuth the boost direction was
+    // silently wrong. Reconstruct the Cartesian vector with the BL hats
+    // computed above (r_hat/th_hat/ph_hat are world-Cartesian unit vectors,
+    // so this is exact — and identical for both spacetimes, whose local
+    // static frames share the same BL triad directions).
+    float  D_obs    = 1.0f;
+    float3 beta_obs = sys.cam_beta_r   * r_hat
+                    + sys.cam_beta_th  * th_hat
+                    + sys.cam_beta_phi * ph_hat;
+    if (sys.cam_moving != 0) {
+        float b2 = dot(beta_obs, beta_obs);
+        b2 = min(b2, 0.99980f);                 // gamma <= ~50: no degenerate boosts
+        if (b2 > 1e-12f) {
+            float gam   = rsqrt(1.0f - b2);
+            float bd    = dot(beta_obs, rd);
+            float denom = 1.0f - bd;
+            float3 d_par  = (bd / max(b2, 1e-12f)) * beta_obs;   // component along beta
+            float3 d_perp = rd - d_par;
+            rd   = normalize((d_par - beta_obs) / denom + d_perp / (gam * denom));
+            D_obs = gam * (1.0f + dot(beta_obs, rd));
+        }
+    }
 
     // ----- Majumdar-Papapetrou binary: a different spacetime entirely. -----
     if (sys.bh_mode == BH_MP_BINARY) {
@@ -870,6 +1558,13 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                 float w8 = clamp(float(mp.crossings) * 0.2f, 0.0f, 1.0f);
                 col = mix(float3(0.05f, 0.06f, 0.10f), float3(0.55f, 0.20f, 0.65f), w8);
             }
+        } else if (sys.lens_mode == LENS_TIMEDELAY) {
+            // MP flight time ∫U²dλ: captured rays → saturated (infinite
+            // coordinate time at the extremal throat), trapped rays → mid gray.
+            float u = log2(1.0f + mp.delay / 2.0f) / log2(65.0f);
+            col = (mp.fate == 1) ? float3(1.00f, 0.98f, 0.92f)
+                 : (mp.fate == 0) ? float3(0.50f, 0.50f, 0.52f)
+                 : delay_map(u);
         } else if (mp.fate != 2) {
             // Captured OR budget-exhausted. A ray still whirling in the chaotic
             // region between the holes is not looking at the sky — rendering it
@@ -877,14 +1572,42 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
             // where it is most conspicuous.
             col = float3(0.0f);
         } else {
-            col = (sys.lens_mode == LENS_CHECKER)
-                ? checker_sky(mp.exit_dir, cam.camForward.xyz)
-                : (float3)sampleBackground_half(mp.exit_dir, sys.time,
-                                                sys.star_scint, sys.nebula_int);
+            // Same sky treatment as the Kerr path: chromatic + bolometric
+            // observer Doppler (the MP branch consumes the hoisted
+            // camera-plane block, so D_obs is live here too). The stylized
+            // glow is intentionally not boosted — it is a decorative
+            // emissive, not a radiometric emitter.
+            if (sys.lens_mode == LENS_CHECKER) {
+                // Same observer treatment as the Kerr checker path (whose
+                // checker background flows through the standard bg block and
+                // takes the bolometric D^4 there): the pattern is aberrated
+                // for free by the redirected launch, the intensity takes the
+                // bolometric factor, and there is no chromatic tint to apply
+                // — the checkerboard is monochrome.
+                float doppler4_ck = D_obs * D_obs;
+                doppler4_ck *= doppler4_ck;
+                col = checker_sky(mp.exit_dir, cam.camForward.xyz) * doppler4_ck;
+            } else {
+                half3 neb_part, star_part;
+                sampleBackground_parts(mp.exit_dir, sys.time, sys.star_scint,
+                                       sys.nebula_int, neb_part, star_part);
+                float doppler4_mp = D_obs * D_obs;
+                doppler4_mp *= doppler4_mp;
+                col = ((float3)neb_part + (float3)star_part
+                       * star_doppler_tint(D_obs)) * doppler4_mp;
+            }
             col += mp.emis;
         }
-        out.write(float4(col, 1.0f), pix);
-        return;
+        if (sys.debug_fate) {
+            // Same R = fate/4 convention as the Kerr path (0 trapped/budget-
+            // exhausted, 0.25 captured, 0.5 escaped). G carries the whirl
+            // count: number of inter-hole mass crossings / 8 — the chaotic
+            // scattering diagnostic (the RING_ORDER lens quantizes it to 5
+            // colors; this keeps the raw count).
+            col = float3(mp.fate == 2 ? 0.5f : (mp.fate == 1 ? 0.25f : 0.0f),
+                         float(mp.crossings) * 0.125f, 0.0f);
+        }
+        return float4(col, 1.0f);
     }
 
     KerrConst kerr;
@@ -897,16 +1620,9 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     const float r_in  = max(sys.r_isco, r_horizon * 1.2f);
     const float r_out = sys.disk_r_out;
 
-    // ----- Camera Cartesian -> Boyer-Lindquist. -----
-    float r_obs       = length(ro_bh);
-    float cos_th_obs  = clamp(ro_bh.y / r_obs, -1.0f, 1.0f);
-    float sin_th_obs  = sqrt(max(1.0f - cos_th_obs * cos_th_obs, 1e-9f));
-    float phi_obs     = atan2(ro_bh.z, ro_bh.x);
-    float sin_ph_obs  = sin(phi_obs);
-    float cos_ph_obs  = cos(phi_obs);
+    // (Camera BL coordinates + hats were computed ABOVE the spacetime
+    // branch — the observer-motion block shares them, see the frame note.)
 
-    float3 r_hat, th_hat, ph_hat;
-    bl_basis(sin_th_obs, cos_th_obs, sin_ph_obs, cos_ph_obs, r_hat, th_hat, ph_hat);
     float n_r  = dot(rd, r_hat);
     float n_th = dot(rd, th_hat);
     float n_ph = dot(rd, ph_hat);
@@ -951,7 +1667,23 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     {
         float c2 = cos_th_obs * cos_th_obs;
         kerr.QC = p_th0 * p_th0 + c2 * (kerr.L * kerr.L / max(s2_obs, 1e-9f) - kerr.a2);
+        kerr.sin_wall = kerr_sin_wall(kerr.a2, kerr.L, kerr.QC);
+        kerr.th_wall  = asin(kerr.sin_wall);
     }
+
+    // ----- Polarization reference transport (declared ahead of the closed-
+    // form early-out; computed after the photon state exists below). The
+    // reference 4-vector w starts as the SCREEN-RIGHT direction lifted into a
+    // spacelike BL vector orthogonal to the photon momentum (ZAMO spatial
+    // map), then rides the geodesic under parallel transport. Backward
+    // raytracing with a screen-anchored reference means the angle between an
+    // emitted E-vector and w's local spatial part IS the on-screen
+    // polarization angle measured from screen-right — no per-image-frame
+    // bookkeeping at the observation end. Requires the RK4 tracer: the host
+    // forces solver_mode = 0 when polarization is on, so the closed-form
+    // path (which has no transport) never runs with w live.
+    float4 w_pol = float4(0.0f);
+    bool  pol_on = (sys.polarization != 0);
 
     // ----- Closed-form path (thin disk, Kerr-Newman). -----
     // Evaluates the equatorial-crossing radii directly instead of stepping.
@@ -959,7 +1691,8 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     // that misses the disk, jets/glow in front of it — falls through to the
     // RK4 loop below, which remains the reference implementation.
     if (sys.solver_mode == 1 && sys.disk_model == DISK_THIN &&
-        sys.jet_int <= 0.0f && sys.disk_density > 0.0f) {
+        sys.jet_int <= 0.0f && sys.disk_density > 0.0f &&
+        sys.lens_mode != LENS_TIMEDELAY) {   // closed form has no time integral
         float xs[8];
         int nx = analytic_crossings(kerr.a, Q_ch, kerr.L_arr, kerr.QC,
                                     r_obs, acos(cos_th_obs), p_th0 * p_th0,
@@ -970,7 +1703,7 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
             for (int n = 0; n < nx; n++) {
                 if (xs[n] > r_in && xs[n] < r_out) {
                     float g_here;
-                    float3 emis = disk_surface_emission(xs[n], kerr, sys, r_in, r_out, g_here);
+                    float3 emis = disk_surface_emission(xs[n], kerr, sys, r_in, r_out, D_obs, g_here);
                     if (n >= 1 && sys.photon_ring_boost > 0.0f)
                         emis *= (1.0f + sys.photon_ring_boost);
                     float3 colA = emis;
@@ -983,8 +1716,7 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                     } else if (sys.lens_mode == LENS_REDSHIFT) {
                         colA = diverging_map((clamp(g_here, 0.4f, 1.6f) - 0.4f) / 1.2f);
                     }
-                    out.write(float4(colA, 1.0f), pix);
-                    return;
+                    return float4(colA, 1.0f);
                 }
             }
         }
@@ -994,18 +1726,46 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
 
     GeoState s;
     s.r = r_obs; s.th = acos(cos_th_obs); s.ph = phi_obs;
-    s.pr = p_r0; s.pth = p_th0;
+    s.pr = p_r0; s.pth = p_th0; s.t = 0.0f;
+
+    if (pol_on) {
+        // Lift screen-right into the BL frame at the camera. r_hat/th_hat/
+        // ph_hat are orthonormal Cartesian directions, so the dots ARE the
+        // local ZAMO spatial components of Rt; w^t = 0 makes w orthogonal to
+        // the ZAMO observer, and the spatial projector (pol_reproject) then
+        // removes any residual component along the ray's local direction
+        // (Rt is perpendicular to rd in flat screen space, so this is a
+        // small correction only).
+        KNMetric g_obs = kn_metric(r_obs, cos_th_obs, sin_th_obs, kerr.a, kerr.a2, kerr.Q2);
+        w_pol = zamo_spatial(dot(Rt, r_hat), dot(Rt, th_hat), dot(Rt, ph_hat), g_obs);
+        GeoState d0 = kerr_rhs(s, kerr);
+        w_pol = pol_reproject(w_pol, float4(d0.t, d0.r, d0.th, d0.ph), g_obs);
+    }
 
     float prev_cos = cos_th_obs;
     float prev_r   = r_obs;
     float prev_ph  = phi_obs;
     // Polar-cap phi bypass: inside th < CAP of the axis, dphi/dlambda is
     // numerically meaningless (BL coordinate singularity, clamped 1/sin^2
-    // integrand). Freeze phi at cap entry and apply the exact through-the-pole
-    // jump of pi on exit — exact in spherical symmetry, O(a * CAP) for Kerr.
+    // integrand). Freeze phi at cap entry; replay the azimuth rotation of any
+    // pole crossings that happened during the visit, both at exit and — this
+    // is the part the old "always add pi on exit" rule got wrong — while
+    // still inside the cap, so a ray that ESCAPES inside the cap and a
+    // neighbor that exits it one step apart reconstruct the same sky
+    // direction. Each physical crossing of the axis rotates the azimuth by
+    // exactly pi (the BL chart's double cover); a cap dip with NO crossing
+    // must rotate it by zero.
     const float POLE_CAP = 0.01f;
     bool  in_pole_cap = false;
     float ph_cap_entry = 0.0f;
+    float ph_rot       = 0.0f;   // accumulated pi-per-pole-crossing rotation
+    float ph_rot_entry = 0.0f;   // ph_rot when the current cap visit began
+    float ph_sweep     = 0.0f;   // true azimuthal sweep accumulated inside the
+                                 // current cap visit (quadrature per step — see
+                                 // the sweep block in the loop; the plain freeze
+                                 // assumed non-crossing dips sweep by zero,
+                                 // which is off by up to ~pi)
+    float ph_rot_prev_step = 0.0f; // ph_rot before the current step's flips
     int   crossings = 0;         // equatorial crossings BEFORE the accepted hit
     int   hit_order = -1;        // image order n of the accepted disk hit
     float hit_g     = 1.0f;      // g-factor at the accepted disk hit
@@ -1016,42 +1776,141 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
     const float vol_r_max = 0.5f * (sys.torus_r0 * 2.4f) + 1.0f;
     int   fate      = 0;         // 0 = budget exhausted, 1 = captured, 2 = escaped,
                                  // 3 = disk hit, 4 = absorbed in foreground media
+    bool  ray_escaped = false;   // integration ended on the escape condition
+                                 // (fate may still be 3: a volumetric hit has
+                                 // priority for the lens diagnostics, but the
+                                 // background term still applies — the torus
+                                 // is optically thin, so stars shine through)
+#if BH_TELEMETRY
+    float dbg_stage = 0.0f;      // BH_FATE_DEBUG: first stage that went non-finite
+                                 // 1 rk4-state, 2 post-torus, 3 post-disk,
+                                 // 4 post-glow, 5 post-background
+    float dbg_minr = 1e30f;      // BH_FATE_DEBUG=2: minimum r over the trace
+    float dbg_r10 = -1.0f, dbg_pr10 = 0.0f, dbg_pth10 = 0.0f;   // DEBUG=5 snapshot
+    float dbg_r5  = -1.0f, dbg_pr5  = 0.0f, dbg_pth5  = 0.0f;   // DEBUG=6 snapshot
+    float dbg_s20 = -1.0f, dbg_p20 = 0.0f, dbg_q20 = 0.0f;      // DEBUG=7: state after step 20
+    float dbg_ta = 0.0f, dbg_tb = 0.0f, dbg_ha = 0.0f;
+    float3 dbg_D = float3(0.0f), dbg_E = float3(0.0f), dbg_F = float3(0.0f);
+    float3 dbg_G = float3(0.0f);
+    float dbg_tpb = 0.0f, dbg_hb = 0.0f, dbg_tc = 0.0f;
+    float dbg_s60 = -1.0f, dbg_p60 = 0.0f, dbg_q60 = 0.0f;      // DEBUG=8: state after step 60
+    int   dbg_n = 0;
+    int   dbg_nwall = 0;      // steps with |sin(theta)| < 2e-3
+#endif
 
     const float r_esc = max(500.0f, r_obs * 1.05f);
 
     float3 col_accum = float3(0.0f);
+    // Constraint-controller step scale: 1.0 = the geometry controller's own
+    // verdict; shrunk (halved, floor 1/256) whenever the measured null
+    // residual exceeds tolerance, recovering x1.1 per step. Stays exactly
+    // 1.0 in the healthy regime — bit-neutral there.
+    float h_scale = 1.0f;
+    // Linear-polarization Stokes accumulators (Q, U in the screen-anchored
+    // reference frame; same units as col_accum — emission-weighted, so
+    // Q/I is the observed polarization fraction). Zero unless pol_on.
+    float3 Q_accum = float3(0.0f);
+    float3 U_accum = float3(0.0f);
     float  trans     = 1.0f;
+    // Step budget, doubled up to twice ("second wind"): a ray still
+    // un-resolved at the end of its budget is overwhelmingly a strong-field
+    // straggler — a near-critical photon-ring orbit winding around the shell,
+    // or a near-horizon crawler whose controller-mandated tiny steps have not
+    // yet reached the horizon. Both are rays whose fate is DECIDABLE with more
+    // steps, and both were previously dumped into fate 0, whose old rendering
+    // (undeflected sky) painted the sky into exactly the photon-ring region
+    // where that is most wrong. The budget doubles at most twice for
+    // every ray that reaches the end unbroken; genuinely trapped whirlers
+    // still terminate, now honestly (see the fate-0 rendering below). Rays
+    // that break earlier are untouched: they exit through the same breaks at
+    // the same states, so renders are bit-identical everywhere except the
+    // former fate-0 population.
+    int kerr_budget = 1200;
 
-    for (int i = 0; i < 1200; i++) {
+    for (int i = 0; i < kerr_budget; i++) {
         // Capture: trans = 0 keeps the background out (the escape block is
         // gated on fate), but emission already accumulated BETWEEN the camera
         // and the horizon (jets, glow) is real foreground light and is kept —
         // zeroing it would notch the jet where it crosses the shadow.
         if (s.r < r_horizon * 1.02f) { fate = 1; trans = 0.0f; break; }
-        if (s.r > r_esc)             { fate = 2; break; }
-        if (s.r > 30.0f && s.pr > 0.0f) { fate = 2; break; }
+        // Escape: only *classify* as fate=2 if no volumetric hit already
+        // decided the fate, but ALWAYS stop integrating. A fate=3 ray that
+        // keeps flying used to run out the whole step budget: past r~30 the
+        // controller's 1e-9 rate floor hands out dlam~5e7 steps that double r
+        // every step until fp32 overflows near r~1e19 — measured: the RK4
+        // state goes non-finite at step ~525 on EVERY unabsorbed torus ray
+        // (harmless to the image only because emission was banked before the
+        // blow-up, but it burns ~400 far-field steps per ray and is one bug
+        // away from leaking Inf into col_accum).
+        if (s.r > r_esc || (s.r > 30.0f && s.pr > 0.0f)) {
+            ray_escaped = true;
+            if (fate == 0) fate = 2;
+            break;
+        }
 
         // ----- Adaptive affine step (RAPTOR-style inverse-sum controller). -----
         // Step shrinks where any coordinate moves fast (photon-shell whirls,
         // near-horizon approach) and grows to ~0.05 r in the far field.
         GeoState d = kerr_rhs(s, kerr);
-        // Pole treatment (RAPTOR-style): the polar-rate term scales inversely
-        // with the distance to the nearest pole, so steps shrink through the
-        // coordinate singularity and the fast phi/p_theta swing is resolved;
-        // the dphi term is weighted by sin(theta) since coordinate phi-motion
-        // at the axis is degenerate and must not starve the step size.
+        // Pole treatment: the BL axis is a COORDINATE singularity, not a
+        // physical one — a trajectory crossing it is smooth in Cartesian
+        // space, so theta itself must NOT be charged a 1/pole_dist stiffness
+        // (that term made every axis-crossing ray's cost diverge
+        // logarithmically: pole-dipping rays exhausted any finite budget).
+        // The genuinely stiff polar effects keep their own terms: the
+        // dphi term is weighted by sin(theta) (coordinate phi-motion at the
+        // axis is degenerate; the CARTESIAN azimuthal rate dphi*sin(theta)
+        // stays bounded for every ray, since L != 0 keeps the ray a finite
+        // axial distance from the axis, and L = 0 has no phi motion), and
+        // the p_theta term below resolves the STIFF polar turning point:
+        // |dtheta| vanishes exactly at the turn while the L^2/sin^3(theta)
+        // wall kicks p_theta impulsively — without it the controller steps
+        // through the impulse and the theta-phase (hence every later
+        // equatorial crossing radius) is corrupted for near-axis rays.
         float sin_th_rate = sqrt(max(1.0f - prev_cos * prev_cos, 0.0f));
-        float pole_dist = max(min(s.th, 3.14159265f - s.th), 1e-3f);
-        // The p_theta term resolves the STIFF polar turning point: |dtheta|
-        // vanishes exactly at the turn while the L^2/sin^3(theta) wall kicks
-        // p_theta impulsively — without this term the controller steps through
-        // the impulse and the theta-phase (hence every later equatorial
-        // crossing radius) is corrupted for near-axis rays.
-        float rate = fabs(d.r) / max(s.r, 0.5f) + fabs(d.th) / min(pole_dist, 1.0f)
+        // NOTE: no force-gradient term here. One was tried (bounding the
+        // relative change of the 1/sin^3 wall force at 5%/step) and removed:
+        // rays with tiny |L| spend their ENTIRE outbound flight near the BL
+        // axis (their asymptote IS the axis: axial offset ~ |L|*r), where
+        // sin ~ 1e-3 forever and the gradient term capped h at ~0.02 for
+        // hundreds of steps — budget exhaustion for every pole-on-view ray.
+        // The wall turn is instead protected by (a) the proactive wall cap
+        // below, (b) the exact hard-wall reflection after the step, and
+        // (c) the full invariant re-projection in the controller — together
+        // they make ramp-quadrature errors both bounded and self-healing.
+        float rate = fabs(d.r) / max(s.r, 0.5f) + fabs(d.th)
                    + fabs(d.pth) / (fabs(s.pth) + 1.0f)
                    + fabs(d.ph) * sin_th_rate + 1e-9f;
         float dlam = 0.05f / rate;
         dlam = min(dlam, 0.35f * max(s.r - r_horizon, 1e-3f) / max(fabs(d.r), 1e-6f));
+        // Proactive polar-wall cap. The ray's own turning angle is known in
+        // closed form from the constants — Theta(theta_min) = 0 gives
+        // sin(theta_min) = |L|/sqrt(QC + a^2) near the pole — so the step is
+        // capped to land short of the wall, exactly like the radial horizon
+        // cap above. This is PROACTIVE by design: the wall force is an
+        // impulse no reactive term can anticipate (measured: with h ~ 0.7 a
+        // ray covers 300x the wall distance in one step, the RK4 quadrature
+        // through that single step destroyed the Carter split p_th^2
+        // 84 -> 33, and the ray — on-shell after every rescue — flew on a
+        // b_eff = 5.4 capturing orbit it does not belong to). L = 0 rays are
+        // exempt: they have no wall at all, and their axis crossing is smooth
+        // in Cartesian space (the lesson of the removed pole-stiffness term).
+        if (kerr.L != 0.0f) {
+            // Only near-polar walls are impulses. Mid-latitude turns are
+            // resolved by the reactive terms, and capping them starves rays
+            // launched at their own turning angle (dwall ~ 0). The cap binds
+            // only outside the wall heading in: past the wall dwall <= 0
+            // would floor every step.
+            float th_min = kerr.th_wall;
+            bool near_pole = th_min < 0.05f;
+            bool north_in = near_pole && (d.th < -1e-6f) && (s.th > th_min);
+            bool south_in = near_pole && (d.th > 1e-6f) && (s.th < 3.14159265f - th_min);
+            if (north_in || south_in) {
+                float dwall = (d.th < 0.0f) ? (s.th - th_min)
+                                            : ((3.14159265f - th_min) - s.th);
+                dlam = min(dlam, 0.5f * max(dwall, 0.0f) / max(fabs(d.th), 1e-9f));
+            }
+        }
         // Volumetric mode integrates an extended emitting body rather than a
         // surface: cap the step so the density profile is sampled, not
         // stepped over. (The geometry-driven controller alone would take
@@ -1059,22 +1918,362 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         if (sys.disk_model == DISK_VOLUMETRIC && s.r < vol_r_max)
             dlam = min(dlam, 0.35f);
         dlam = max(dlam, 1e-4f);
+        // Closed-loop constraint control: the measured null residual scales
+        // the step (see the post-step block below — it computes the residual
+        // at the ARRIVED state, so it governs the NEXT step's size here).
+        dlam *= h_scale;
+        dlam = max(dlam, 1e-4f);
+        // Coordinate-motion floor (the wall-turn Zeno deadlock, Loop 21).
+        // Near a polar wall the closing speed |dtheta| collapses with
+        // p_theta (p_th ~ sqrt(Theta) -> 0 at the turn), and the controller's
+        // floor step h = 1e-4 then moves theta by |dtheta|*h ~ 1.2e-7 —
+        // BELOW half an ulp of theta ~ 3.14 (ulp = 2.4e-7). theta freezes
+        // exactly; Theta(theta_frozen) becomes a constant; and the floor
+        // rescue re-projects p_th = sign*sqrt(Theta) to that SAME value
+        // every step, erasing the wall force's deceleration before it can
+        // accumulate. The ray enters a period-1 limit cycle — RK4 step,
+        // rescue restore, identical state — and burns its entire budget
+        // parked one ulp from the wall (fp32 mirror-reproduced: theta,
+        // p_th, p_r bit-identical across 3600 consecutive steps, rescue
+        // firing every step, rel parked at 2.4e-5). The cure is to guarantee
+        // theta can always cross at least ~2 ulp per step: raise the step
+        // until |dtheta|*h >= 2*ulp(theta), capped hard (the cap only
+        // engages when |dtheta| ~ 0 — exactly the turn — where the frozen
+        // wall force makes the RK4 quadrature exact anyway, and the
+        // reflection + rescue repair any stage-state excursion). Non-binding
+        // everywhere the controller is healthy: the natural step exceeds
+        // this floor by orders of magnitude away from polar turns.
+        // Gated on the step already being at its absolute floor: that is
+        // the deadlock condition (h_scale pinned, controller step clamped).
+        // Ungated, the floor inflates steps whenever |dtheta| * h < 2 ulp —
+        // which includes ordinary mid-whirl theta-turn dips — and measurably
+        // degraded the photon-sphere whirl residual (TEST 36, 2.10e-8).
+        float dth_abs = fabs(d.th);
+        if (dth_abs > 1e-12f && dlam <= 1.0001e-4f) {
+            float ulp_th = 2.3841858e-07f * max(fabs(s.th), 0.25f);
+            dlam = max(dlam, min(2.0f * ulp_th / dth_abs, 0.02f));
+        }
+        // Same Zeno deadlock at a RADIAL turning point: p_r -> 0 there, so
+        // |dr|*h falls below an ulp of r, r freezes bit-exact, R(r_frozen)
+        // is constant, and the rescue re-projects p_r to the SAME
+        // sqrt(R/Delta) every step — a period-1 limit cycle that burns the
+        // budget (measured: spin-0.9 pole-on exhausted rays parked at
+        // r ~ 9.3 in a compound radial+polar turn with h_scale = 1.0 —
+        // the CONTROLLER was healthy; the coordinate itself was frozen).
+        float dr_abs = fabs(d.r);
+        if (dr_abs > 1e-12f && dlam <= 1.0001e-4f) {
+            float ulp_r = 2.3841858e-07f * max(s.r, 0.5f);
+            dlam = max(dlam, min(2.0f * ulp_r / dr_abs, 0.02f));
+        }
 
-        s = kerr_rk4(s, dlam, kerr);
+        // Periodic algebraic re-projection of w against k (w·k = 0). RK4
+        // transports the pair together so the constraint drifts only at
+        // O(h²) per step, but near-critical whirls stack thousands of steps;
+        // every 8th step projects the drift back out using the pre-step
+        // state/tangent pair (d is evaluated exactly at s, so this is the
+        // consistent pairing). The metric poles are guarded like pol_rhs's.
+        if (pol_on && ((i & 7) == 0)) {
+            float sn_p = max(sqrt(max(1.0f - prev_cos * prev_cos, 0.0f)), 1e-4f);
+            KNMetric g_p = kn_metric(s.r, prev_cos, sn_p, kerr.a, kerr.a2, kerr.Q2);
+            w_pol = pol_reproject(w_pol, float4(d.t, d.r, d.th, d.ph), g_p);
+            // Renormalize the reference to unit TRUE norm g(w,w) — covariant
+            // metric on contravariant components, same form pol_reproject
+            // now uses. pol_stokes normalizes the projected reference anyway,
+            // so the scale is physically irrelevant; the point is bounding
+            // |w| so the sky-plane projection in zamo_decompose cannot
+            // NaN through huge - huge*n cancellation. A w whose norm is not
+            // finite and positive (k-gauge-dominated: w ~ alpha*k has
+            // g(w,w) ~ 0, or an RK4 blowup) is left / zeroed respectively;
+            // pol_stokes degrades such pixels to unpolarized (0,0), never
+            // to NaN. Magnitude comparisons, not isfinite(): under
+            // MTLMathModeRelaxed the compiler may assume NaNs never occur
+            // and fold isfinite/isnan checks away entirely (measured), so
+            // every NaN sentinel in this pipeline is a range test.
+            float wn2 = g_p.gtt * w_pol.x * w_pol.x
+                      + 2.0f * g_p.gtphi * w_pol.x * w_pol.w
+                      + g_p.gphph * w_pol.w * w_pol.w
+                      + g_p.grr * w_pol.y * w_pol.y
+                      + g_p.gthth * w_pol.z * w_pol.z;
+            if (wn2 > 1e-8f && wn2 < 1e8f) {
+                w_pol *= 1.0f / sqrt(wn2);
+            } else if (!(wn2 < 1e8f)) {
+                w_pol = float4(0.0f);   // NaN or huge: unpolarized fallback
+            }
+        }
+
+        // Always the SAME integrator function (see kerr_rk4_pol: one codegen
+        // for both modes is what makes BH_POL=1 bitwise-neutral on the
+        // standard render).
+        GeoState s_prev = s;   // pre-step state: the polar-cap sweep quadrature
+                               // below reconstructs this step's stage points
+        s = kerr_rk4_pol(s, w_pol, dlam, kerr, pol_on);
+        // Hard-wall reflection (safety net behind the proactive cap): a step
+        // that still lands past theta_min sits where Theta < 0 — no null
+        // direction exists. Replace the overshoot with the exact elastic
+        // bounce about the turning point (theta -> 2*theta_min - theta,
+        // p_th directed off the wall): 1D energy-conserving, preserves |p_th| and hence
+        // the Carter constant to second order in the (now tiny) overshoot.
+        // L = 0 rays have no wall (Theta = QC > 0 everywhere) and never
+        // enter this branch; their theta = 0 crossing keeps the existing
+        // axis reflection below.
+        if (kerr.L != 0.0f) {
+            float cos_w = cos(s.th);
+            float sn_w  = sin(s.th);
+            if (kerr_Theta(cos_w, sn_w, kerr) < 0.0f) {
+                float th_min_w = kerr.th_wall;
+                float th_wall  = (s.th > 1.5707963f) ? (3.14159265f - th_min_w) : th_min_w;
+                s.th  = 2.0f * th_wall - s.th;
+                // Point p_theta away from the wall. Flipping the sign instead
+                // would send a ray that RK4 already turned back into it.
+                s.pth = (th_wall > 1.5707963f) ? -fabs(s.pth) : fabs(s.pth);
+            }
+        }
+#if BH_TELEMETRY
+        dbg_minr = min(dbg_minr, s.r);
+        if (dbg_r10 < 0.0f && s.r < 10.0f) {
+            dbg_r10 = s.r; dbg_pr10 = s.pr; dbg_pth10 = s.pth;
+        }
+        if (dbg_r5 < 0.0f && s.r < 5.0f) {
+            dbg_r5 = s.r; dbg_pr5 = s.pr; dbg_pth5 = s.pth;
+        }
+        dbg_n++;
+        if (fabs(sin(s.th)) < 2e-3f) dbg_nwall++;
+        if (dbg_n == 20) { dbg_s20 = s.r; dbg_p20 = s.pr; dbg_q20 = s.pth; }
+        if (dbg_n == 60) { dbg_s60 = s.r; dbg_p60 = s.pr; dbg_q60 = s.pth; }
+    if (dbg_n == 1199) { dbg_s60 = s.r; dbg_p60 = s.th; dbg_q60 = s.pth; }   // reused: mid-flight
+        if (dbg_n == 1200) { dbg_ta = s.th; dbg_tpb = s.pth; dbg_ha = dlam; }
+        if (dbg_n == 1400) { dbg_tb = s.th; dbg_ta = s.pth; dbg_hb = dlam; dbg_tc = s.r; }
+        // stage 1: RK4 step produced non-finite state (first hit is sticky)
+        if (dbg_stage == 0.0f && sys.debug_fate &&
+            (isnan(s.r) || isinf(s.r) || isnan(s.pr) || isinf(s.pr) ||
+             isnan(s.th) || isinf(s.th) || isnan(s.pth) || isinf(s.pth))) {
+            dbg_stage = 1.0f;
+        }
+#endif
+
+        // ----- Closed-loop constraint control (the MP tracer's philosophy
+        // applied to the null condition). The RHS above is exact ONLY on
+        // H = 0 (the dropped d(1/Sigma) terms are proportional to H), so
+        // keeping the state on that surface is not bookkeeping — it is what
+        // makes every subsequent step the correct flow. The residual
+        // 2H*Sigma is free to evaluate (state + conserved quantities, no
+        // metric inverse) and drives two responses:
+        //   * step control: residual above tolerance halves the next step;
+        //     recovery is x1.1 per step back to full size. In the healthy
+        //     regime (rel ~ 1e-10 for RK4 at these step sizes) h_scale stays
+        //     EXACTLY 1.0 — 1.0*1.1 clamps to 1.0 — so healthy renders are
+        //     bit-identical to the unmonitored integrator.
+        //   * rescue: a residual above the rescue threshold means the state
+        //     has fallen OFF the surface; re-project (pr, pth) jointly along
+        //     their common direction onto Delta pr^2 + pth^2 = R/Delta +
+        //     Theta. That preserves the geodesic identity (E, L, QC all
+        //     fixed) and restores H = 0 exactly — the same move as the MP
+        //     tracer's |xdot| = E re-projection. The threshold sits ONE
+        //     decade above the halving band, NOT far above it: integration
+        //     error accumulates monotonically (smaller steps prevent NEW
+        //     drift but never remove the accumulated bias), so a residual
+        //     stranded between the two thresholds would deadlock the
+        //     controller — h_scale pinned at its floor with the ray frozen
+        //     mid-trajectory until the budget exhausts. Rescue IS the
+        //     remedy for exactly that band. Skipped when the required
+        //     value is negative (the state sits in a kinematically forbidden
+        //     region — no null direction exists there; step shrinking is the
+        //     only honest response) or the current form is ~0 (nothing to
+        //     scale). A rescue slightly stales the w-reprojection pairing
+        //     below (d was evaluated pre-step); the next 8th-step cycle
+        //     re-projects w against the current tangent, which cleans it.
+        float cos_new = cos(s.th);
+        float sn_new  = sin(s.th);
+        float Delta_n = kerr_Delta(s.r, kerr.a2, kerr.Q2);
+        float q_new   = Delta_n * s.pr * s.pr + s.pth * s.pth;
+        float qr_rad  = kerr_R(s.r, kerr) / max(Delta_n, 1e-9f);
+        float Theta_n = kerr_Theta(cos_new, sn_new, kerr);
+        float qr_new  = qr_rad + Theta_n;
+        // The scale includes K = (L - aE)^2 + QC, which is conserved and does
+        // not vanish. q and qr both go to zero where p_r and p_theta turn
+        // together, so normalizing by them alone reads fp32 noise as a 1-4%
+        // violation: h_scale pins at its floor, the rescue re-pins the
+        // momenta every step, and the ray never leaves the turn.
+        float L_aE    = kerr.L - kerr.a * kerr.E;
+        float K_scale = L_aE * L_aE + kerr.QC;
+        float rel_H   = fabs(q_new - qr_new)
+                      / (fabs(q_new) + fabs(qr_new) + fabs(K_scale) + 1e-12f);
+        // Threshold note (Loop 21): an evaluated-noise-aware threshold
+        // (raising halve/rescue above the fp32 evaluation noise of the
+        // cancelling subterms in the Theta and R/Delta zones) was built and
+        // measured here. It is NOT shipped: with the coordinate-motion floor
+        // and the directionally-gated wall cap (both below) the crawl it
+        // targeted is gone under the FIXED thresholds, and the noise
+        // elevation measurably disabled constraint monitoring for
+        // photon-sphere whirlers (q ~ qr ~ 0 makes the relative measure
+        // degenerate) — TEST 13's retrograde critical boundary moved 4%
+        // inward. Fixed thresholds + the two gates are the winning design.
+        // Halving threshold sits at the fp32 RK4 accuracy FLOOR, not
+        // below it (Loop 22): the fp32 integrator's genuine constraint
+        // drift at healthy steps (h ~ 0.3-0.8) is ~1e-5..2e-5 relative —
+        // measured with a full-fp32 replica — so a 1e-5 threshold is
+        // UNACHIEVABLE and h_scale noise-equilibrates at ~0.006, taking
+        // ~7x more steps than the dynamics needs (the crawl that exhausted
+        // edge-on views: 116k rays/frame burning 4800 steps each). The
+        // rescue at 1e-4 still re-projects genuine excursions; whirlers
+        // (rel ~ 2e-8) are untouched; the fp64 suite (drift ~1e-8) is
+        // bit-identical under either threshold.
+        // RESCUE-FIRST control (Loop 22). The fp32 RK4 integrator has a
+        // genuine drift floor of ~1e-5..2e-5 relative at healthy steps
+        // (h ~ 0.3-0.8) — measured with a full-fp32 replica — so halving
+        // on violations below the rescue threshold can never converge: it
+        // noise-equilibrates h_scale at ~0.006 and every ray crawls ~7x
+        // slower than the dynamics needs (the wall-crawl family exhausted
+        // 116k rays/frame at edge-on views). The Carter re-projection is
+        // CHEAP and EXACT — it is the right tool for fp32's drift floor.
+        // So: rescue and halve above 1e-4; tolerate the (1e-5, 1e-4) band
+        // with normal recovery.
+        float halve_thr = 1e-4f;
+        if (rel_H > halve_thr) {
+            h_scale = max(h_scale * 0.5f, 0.00390625f);
+        } else {
+            h_scale = min(h_scale * 1.1f, 1.0f);
+        }
+        bool rescue_H = rel_H > halve_thr;
+        // The skip guard is Theta > 0 (the theta-motion is kinematically
+        // allowed), NOT qr > 0. Inside the polar forbidden band Theta < 0,
+        // but qr = R/Delta + Theta stays positive whenever R/Delta dominates
+        // (measured: qr = +116 with Theta = -129 at r = 16) — under the old
+        // qr > 0 guard the rescue fired IN-BAND.
+        //
+        // The re-projection itself is the FULL invariant projection, not the
+        // earlier joint lam = sqrt(qr/q) scaling of (pr, pth). The lam scaling
+        // enforces only the null cone q = qr — but the cone is a 1-parameter
+        // family: the Carter SPLIT between p_th^2 and Delta*p_r^2 can slide
+        // along it freely. Measured failure: a ray grazing the polar wall at
+        // rho_min = 4e-5 lost p_th^2 84 -> 5.4 across the wall transit (RK4
+        // quadrature error through the ~1/sin^3 force ramp); the state stayed
+        // on-shell (rel ~ 3e-3, rescue nudged lam = 0.997) but its effective
+        // Carter constant collapsed, b_eff fell 9.2 -> 2.3, and the ray
+        // "captured" with b far above b_crit. The true flow conserves
+        // QC = p_th^2 + L^2 cos^2/sin^2 identically (Carter's theorem), so the
+        // exact re-projection is: p_th -> sign(p_th)*sqrt(Theta),
+        // p_r -> sign(p_r)*sqrt(R/Delta) — which restores (E, L, QC) BY
+        // CONSTRUCTION and lands exactly on the null cone. Repeated firings
+        // are corrective, not corruptive: each one restores the true
+        // invariants, so a wall-grazing ray self-heals every step it sits
+        // near the wall. Ordinary rays (rel ~ 1e-7 fp32 noise) never fire and
+        // keep their exact previous arithmetic.
+        if (rescue_H && Theta_n > 0.0f) {
+            s.pth = (s.pth >= 0.0f ? 1.0f : -1.0f) * sqrt(max(Theta_n, 0.0f));
+            // On shell with p_th^2 = Theta: Delta*pr^2 + Theta = R/Delta + Theta
+            // => pr^2 = R/Delta^2 (NOT R/Delta — the first cut of this
+            // projection squared Delta into the momentum and wedged rays at
+            // the wall with |pr| ~ 16 and rel ~ 0.99 every step).
+            float R_here = kerr_R(s.r, kerr);
+            if (R_here > 0.0f) {
+                float pr_new = sqrt(R_here) / max(Delta_n, 1e-9f);
+                s.pr = (s.pr >= 0.0f ? 1.0f : -1.0f) * pr_new;
+            }
+        }
+
+        // ----- Polar-cap azimuth quadrature (supplies what the freeze drops).
+        // The freeze below holds phi = entry + pi-per-crossing, i.e. it assumes
+        // a cap dip with no axis crossing sweeps the azimuth by ZERO. That is
+        // wrong: a path passing the pole at axial distance 0 < d < CAP*r wraps
+        // AROUND the axis, and its Boyer-Lindquist azimuth sweeps by
+        //     2*atan(d/X) - pi,   X = sqrt(CAP^2 r^2 - d^2),
+        // which -> -pi as d -> 0 (continuously matching the crossing's exact
+        // pi jump) and -> 0 at the cap edge. Dropping it leaves every
+        // non-crossing dip up to ~pi out in azimuth while the exactly-
+        // crossing neighbor beside it is correct — the 1-px streak along the
+        // projected spin axis. The freeze exists because RK4 cannot INTEGRATE
+        // the csc^2(theta) rate (h*|f'/f| ~ 2*eps/theta >> 1 near the axis),
+        // but THETA itself is non-stiff — so the true sweep can be quadratured
+        // on this step's own RK4 stage points: Simpson (h/6)(f0 + 4 f_mid + f1)
+        // resolves the integrand's peak whenever theta is resolved, which the
+        // controller guarantees (pole-distance term + the p_theta impulse
+        // term that keeps the turning point stepped through). Crossing steps
+        // quadrature ONLY the smooth frame-dragging piece here — their
+        // singular part IS the pi jump, supplied by ph_rot (the chart's
+        // regularized finite part). Deep dips (theta_min < 1e-4 with no
+        // crossing) inherit the RHS's own pole clamp and under-count; that
+        // band sits far below one pixel. Steps entirely outside the cap never
+        // enter this block: bit-identical to the unfixed integrator.
+        bool swept = in_pole_cap;
+        if (!swept) {
+            float sn2_prev = max(1.0f - prev_cos * prev_cos, 0.0f);
+            float sn2_now  = max(1.0f - cos(s.th) * cos(s.th), 0.0f);
+            swept = (sn2_prev < 1.0e-4f) || (sn2_now < 1.0e-4f);
+        }
+        if (swept) {
+            GeoState k1s = kerr_rhs(s_prev, kerr);
+            GeoState g2  = geo_add(s_prev, k1s, 0.5f * dlam);
+            GeoState k2s = kerr_rhs(g2, kerr);
+            GeoState g3  = geo_add(s_prev, k2s, 0.5f * dlam);
+            GeoState k3s = kerr_rhs(g3, kerr);
+            GeoState g4  = geo_add(s_prev, k3s, dlam);
+            GeoState k4s = kerr_rhs(g4, kerr);
+            // Axis crossing within the step: north (theta sign flip) or south
+            // (theta passing pi). Both are chart jumps the reflection block
+            // below books through ph_rot.
+            bool crossed_axis = (s_prev.th * s.th < 0.0f) ||
+                ((s_prev.th - 3.14159265f) * (s.th - 3.14159265f) < 0.0f);
+            float sweep_step;
+            if (crossed_axis) {
+                float fd1 = (kerr.a * (kerr.E * (s_prev.r - kerr.Q2)) - kerr.a2 * kerr.L)
+                          / (max(kerr_Delta(s_prev.r, kerr.a2, kerr.Q2), 1e-9f)
+                             * kerr_Sigma(s_prev.r, cos(s_prev.th), kerr.a2));
+                float fd2 = (kerr.a * (kerr.E * (g2.r - kerr.Q2)) - kerr.a2 * kerr.L)
+                          / (max(kerr_Delta(g2.r, kerr.a2, kerr.Q2), 1e-9f)
+                             * kerr_Sigma(g2.r, cos(g2.th), kerr.a2));
+                float fd3 = (kerr.a * (kerr.E * (g3.r - kerr.Q2)) - kerr.a2 * kerr.L)
+                          / (max(kerr_Delta(g3.r, kerr.a2, kerr.Q2), 1e-9f)
+                             * kerr_Sigma(g3.r, cos(g3.th), kerr.a2));
+                float fd4 = (kerr.a * (kerr.E * (g4.r - kerr.Q2)) - kerr.a2 * kerr.L)
+                          / (max(kerr_Delta(g4.r, kerr.a2, kerr.Q2), 1e-9f)
+                             * kerr_Sigma(g4.r, cos(g4.th), kerr.a2));
+                sweep_step = (dlam / 6.0f)
+                           * (fd1 + 2.0f * (fd2 + fd3) + fd4);
+            } else {
+                float fmid = 0.5f * (k2s.ph + k3s.ph);
+                sweep_step = (dlam / 6.0f) * (k1s.ph + 4.0f * fmid + k4s.ph);
+            }
+            ph_sweep += sweep_step;
+        }
 
         // Axis reflection: a ray that runs through the pole continues on the
-        // other side (the BL chart's double cover; the phi jump is handled by
-        // the polar-cap bypass below).
-        if (s.th < 0.0f)             { s.th = -s.th;             s.pth = -s.pth; }
-        else if (s.th > 3.14159265f) { s.th = 6.2831853f - s.th; s.pth = -s.pth; }
+        // other side (the BL chart's double cover). Each crossing rotates the
+        // azimuth by exactly pi — applied directly to s.ph, and accumulated
+        // in ph_rot so the polar-cap freeze below can replay the crossings
+        // that happened while phi was frozen.
+        // Chart change at the axis: (θ,φ) -> (−θ, φ+π). The transported
+        // reference must transform with it — ∂_θ flips under the θ reflection
+        // (∂_φ is invariant under the φ shift), so w^θ negates exactly like
+        // p_θ does. Skipping this reflects the polarization map wrongly at
+        // every pole-crossing image.
+        if (s.th < 0.0f)             { s.th = -s.th;             s.pth = -s.pth; s.ph += 3.14159265f; ph_rot += 3.14159265f; if (pol_on) w_pol.z = -w_pol.z; }
+        else if (s.th > 3.14159265f) { s.th = 6.2831853f - s.th; s.pth = -s.pth; s.ph += 3.14159265f; ph_rot += 3.14159265f; if (pol_on) w_pol.z = -w_pol.z; }
 
         bool in_cap_now = (s.th < POLE_CAP) || (s.th > 3.14159265f - POLE_CAP);
-        if (in_cap_now && !in_pole_cap) { in_pole_cap = true; ph_cap_entry = prev_ph; }
-        else if (!in_cap_now && in_pole_cap) {
+        if (in_cap_now && !in_pole_cap) {
+            in_pole_cap = true;
+            // True azimuth at entry, on the cover the ray is actually on now
+            // (a crossing in the entry step has already flipped it).
+            ph_cap_entry = prev_ph + (ph_rot - ph_rot_prev_step);
+            ph_rot_entry = ph_rot;
+            // ph_sweep already carries the entry step's quadratured sweep (the
+            // sweep block ran before this check and the entry step touched the
+            // cap by construction).
+        } else if (!in_cap_now && in_pole_cap) {
             in_pole_cap = false;
-            s.ph = ph_cap_entry + 3.14159265f;
+            s.ph = ph_cap_entry + (ph_rot - ph_rot_entry) + ph_sweep;
+            ph_sweep = 0.0f;
         }
-        if (in_pole_cap) s.ph = ph_cap_entry;
+        if (in_pole_cap) s.ph = ph_cap_entry + (ph_rot - ph_rot_entry) + ph_sweep;
+        if (!in_pole_cap) ph_sweep = 0.0f;   // a one-step graze must not leak
+                                             // into the next visit
+        ph_rot_prev_step = ph_rot;
+#if BH_TELEMETRY
+        if (dbg_n == 1200) { dbg_D = float3(s.th / 3.14159265f, 8.0f + 4.0f * s.pth, 8.0f + 4.0f * s.pr); dbg_G = float3(rel_H * 4096.0f, h_scale * 256.0f, dlam * 65536.0f); }
+        if (dbg_n == 1201) { dbg_E = float3(s.th / 3.14159265f, 8.0f + 4.0f * s.pth, 8.0f + 4.0f * s.pr); }
+        if (dbg_n == 1202) { dbg_F = float3(s.th / 3.14159265f, 8.0f + 4.0f * s.pth, 8.0f + 4.0f * s.pr); }
+#endif
 
         float cos_th = cos(s.th);
 
@@ -1092,6 +2291,8 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
             float sin_th_v = sqrt(max(1.0f - cos_th * cos_th, 0.0f));
             TorusSample ts;
             if (torus_sample(s.r, cos_th, sin_th_v, kerr, sys, ts)) {
+                ts.g *= D_obs;   // observer Doppler: one multiply covers the
+                                 // emissivity power, T_obs and g_accum below
                 // Emissivity scales with n^2 (two-body process, as for
                 // free-free emission) — this is what concentrates the light
                 // at the density peak instead of smearing it along the long
@@ -1111,6 +2312,30 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                 float dI = J_inv * dlam * sys.torus_density * 1.2f;
                 col_accum += trans * chroma * dI;
 
+                // Same screen-anchored comparison as the thin disk: the
+                // torus's synchrotron E-direction vs the transported
+                // reference at the sample state.
+                if (pol_on) {
+                    float sin_th_v2 = sqrt(max(1.0f - cos_th * cos_th, 1e-12f));
+                    KNMetric g_v = kn_metric(s.r, cos_th, max(sin_th_v2, 1e-4f),
+                                             kerr.a, kerr.a2, kerr.Q2);
+                    GeoState d_v = kerr_rhs(s, kerr);
+                    float3 n_v = tangent_local(d_v, g_v);
+                    float2 st_v = pol_stokes(n_v, zamo_decompose(w_pol, g_v).yzw);
+                    // NaN sentry (magnitude test — see the renormalization
+                    // note: isnan/isfinite fold away under relaxed math): a
+                    // degraded reference must degrade this event to
+                    // UNPOLARIZED, not poison the whole accumulator — one NaN
+                    // in Q/U makes Ql/Ul NaN for every later emission on the
+                    // ray and blacks the pixel out through the wheel chain.
+                    // NaN fails every comparison, so the range test rejects
+                    // it; legitimate Stokes components live in [-1, 1].
+                    if (fabs(st_v.x) < 4.0f && fabs(st_v.y) < 4.0f) {
+                        Q_accum += trans * chroma * (dI * st_v.x);
+                        U_accum += trans * chroma * (dI * st_v.y);
+                    }
+                }
+
                 // Emission-weighted redshift for the diagnostic lens.
                 g_weight += dI * trans;
                 g_accum  += ts.g * dI * trans;
@@ -1119,6 +2344,9 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                 if (A_inv > 0.0f) trans *= exp(-A_inv * dlam * sys.torus_density);
             }
         }
+#if BH_TELEMETRY
+        if (dbg_stage == 0.0f && !all_is_finite3(col_accum)) dbg_stage = 2.0f;
+#endif
 
         // ----- Thin-disk surface intersection (optically thick). -----
         if (just_crossed && sys.disk_model == DISK_THIN) {
@@ -1127,12 +2355,37 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
             float ph_at = mix(prev_ph, s.ph, f);
             if (r_at > r_in && r_at < r_out && sys.disk_density > 0.0f) {
                 float g_here;
-                float3 emis = disk_surface_emission(r_at, kerr, sys, r_in, r_out, g_here);
+                float3 emis = disk_surface_emission(r_at, kerr, sys, r_in, r_out, D_obs, g_here);
                 // Higher-order images (n >= 1) are physically demagnified; the
                 // boost slider amplifies them for visibility (0 = physical).
                 int order = crossings - 1;
                 if (order >= 1 && sys.photon_ring_boost > 0.0f)
                     emis *= (1.0f + sys.photon_ring_boost);
+                // Emission-side polarization: the reference rides the same
+                // geodesic, so comparing the emitted E-vector (toroidal-B
+                // synchrotron) with w's local spatial part at the hit state
+                // gives the on-screen angle directly. The hit state is the
+                // post-step state (within one step's θ-motion of the exact
+                // crossing); the frame error is far below one pixel's ray
+                // separation except deep inside the photon ring, where the
+                // transported angle itself swings by ~180°/pixel anyway.
+                if (pol_on) {
+                    float sin_th_h = sqrt(max(1.0f - cos_th * cos_th, 1e-12f));
+                    KNMetric g_h = kn_metric(s.r, cos_th, max(sin_th_h, 1e-4f),
+                                             kerr.a, kerr.a2, kerr.Q2);
+                    GeoState d_h = kerr_rhs(s, kerr);
+                    float3 n_h = tangent_local(d_h, g_h);
+                    float2 st = pol_stokes(n_h, zamo_decompose(w_pol, g_h).yzw);
+                    // NaN sentry (same contract and same magnitude-test
+                    // rationale as the torus site): a non-finite Stokes pair
+                    // degrades this event to unpolarized instead of poisoning
+                    // the accumulators — one NaN here blacks the whole pixel
+                    // out through the wheel's pf/chi chain.
+                    if (fabs(st.x) < 4.0f && fabs(st.y) < 4.0f) {
+                        Q_accum += trans * emis * st.x;
+                        U_accum += trans * emis * st.y;
+                    }
+                }
                 col_accum += trans * emis;
                 trans = 0.0f;
                 hit_order = order;
@@ -1142,6 +2395,10 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                 break;   // optically thick — nothing shines through the disk
             }
         }
+
+#if BH_TELEMETRY
+        if (dbg_stage == 0.0f && !all_is_finite3(col_accum)) dbg_stage = 2.5f;  // post-disk-block
+#endif
 
         // ----- Near-BH glow + ergosphere shimmer (decorative, faint). -----
         // Volumetric terms are weighted by the affine step so brightness is a
@@ -1169,6 +2426,10 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
             }
         }
 
+#if BH_TELEMETRY
+        if (dbg_stage == 0.0f && !all_is_finite3(col_accum)) dbg_stage = 3.0f;
+#endif
+
         // ----- Polar relativistic jets (decorative). -----
         if (sys.jet_int > 0.0f && s.r > 1.2f && s.r < 25.0f) {
             float cos_axis = abs(cos_th);
@@ -1190,14 +2451,25 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         prev_cos = cos_th;
         prev_r   = s.r;
         prev_ph  = s.ph;
+
+        // Second wind (see kerr_budget above): the budget doubles up to twice,
+        // 1200 -> 2400 -> 4800. A ray that crosses both polar walls and its
+        // radial turning point can need ~2.5k-4k steps.
+        if (i == kerr_budget - 1 && kerr_budget < 4800) kerr_budget *= 2;
     }
 
     // ----- Background + stars at escape. -----
-    // Budget-exhausted rays (fate 0) are rare pole-skimming or near-critical
-    // orbits; their state is unreliable, so they fall back to the undeflected
-    // camera direction instead of reconstructing a bogus exit direction.
+    // SKY IS RENDERED ONLY FOR RAYS THAT ESCAPED. A budget-exhausted ray
+    // (fate 0, now rare after the second wind) has no trustworthy exit
+    // direction: reconstructing one from a whirling state is bogus, and the
+    // OLD fallback — the undeflected camera direction — was worse, painting
+    // sky into the photon-ring region where lensing is strongest. The honest
+    // rendering is the MP branch's convention (the "budget-exhausted rays
+    // must not render as sky" invariant, now universal): keep the FOREGROUND
+    // emission already banked along the path (jets, glow — real light), skip
+    // the background. The special lenses classify fate 0 explicitly.
     float3 exit_dir = rd;
-    if (fate == 2) {
+    if (ray_escaped) {
         float cos_th = cos(s.th);
         float sin_th = sqrt(max(1.0f - cos_th * cos_th, 1e-9f));
         float sin_ph_e = sin(s.ph), cos_ph_e = cos(s.ph);
@@ -1216,7 +2488,13 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         float norm     = rsqrt(n_r_out * n_r_out + n_th_out * n_th_out + n_ph_out * n_ph_out + 1e-12f);
         exit_dir = (n_r_out * r_hat_e + n_th_out * th_hat_e + n_ph_out * ph_hat_e) * norm;
     }
-    if (fate == 2 || (fate == 0 && trans > 0.005f)) {
+    // Background applies to every ray that actually reached the sky —
+    // including escaped volumetric-hit rays (the torus is optically thin, so
+    // the attenuated starfield behind the envelope is physical transport, not
+    // a leak). Fate 0 no longer renders sky (see the block header above).
+    // The special lenses overwrite col from fate/hit_order/hit_g, so
+    // this term never disturbs them.
+    if (ray_escaped) {
         float cos_th = cos(s.th);
         float sin_th = sqrt(max(1.0f - cos_th * cos_th, 1e-9f));
         float sin_ph_e = sin(s.ph), cos_ph_e = cos(s.ph);
@@ -1224,7 +2502,15 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         if (sys.lens_mode == LENS_CHECKER) {
             bg = checker_sky(exit_dir, cam.camForward.xyz);
         } else {
-            bg = (float3)sampleBackground_half(exit_dir, sys.time, sys.star_scint, sys.nebula_int);
+            // Chromatic + bolometric Doppler, split by source: the point
+            // stars shift hue as T -> D*T (exact for blackbodies — Wien
+            // covariance), the nebula (dust, not thermal) keeps its color
+            // and takes only the bolometric factor below.
+            half3 neb_part, star_part;
+            sampleBackground_parts(exit_dir, sys.time, sys.star_scint,
+                                   sys.nebula_int, neb_part, star_part);
+            float3 tint = star_doppler_tint(D_obs);
+            bg = (float3)neb_part + (float3)star_part * tint;
         }
 
         // Companion stars: straight-ray sphere intersection from the escape
@@ -1249,10 +2535,28 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
                 float d2 = dot(oc, oc) - best_t * best_t;
                 float R2 = objs[best_j].posRadius.w * objs[best_j].posRadius.w;
                 float limb = sqrt(max(1.0f - d2 / R2, 0.0f));        // limb darkening
-                bg = objs[best_j].color.xyz * (0.6f + 1.4f * limb) * 2.0f;
+                // Same Doppler tint as the point stars: the companion's RGB
+                // is not a blackbody, but the hue shift is the right one.
+                bg = objs[best_j].color.xyz * (0.6f + 1.4f * limb) * 2.0f
+                   * star_doppler_tint(D_obs);
             }
         }
+        // Observer Doppler on the sky: I_obs = D^4 I_ZAMO (specific-intensity
+        // invariant I_nu/nu^3 integrated over frequency). The PATTERN is
+        // already aberrated — the redirected launch direction re-maps
+        // screen pixels to sky positions — and the CHROMATIC half now rides
+        // the star tint above (T -> D*T, exact blackbody covariance); this
+        // factor is the bolometric half. Special lenses overwrite col
+        // downstream, so this factor never disturbs them; for a static
+        // camera D_obs == 1: tint = (1,1,1) exactly (x/x in IEEE) and
+        // x*1.0f is a bit-exact no-op (neutrality).
+        float doppler4 = D_obs * D_obs;
+        doppler4 *= doppler4;
+        bg *= doppler4;
         col_accum += trans * bg;
+#if BH_TELEMETRY
+        if (dbg_stage == 0.0f && !all_is_finite3(col_accum)) dbg_stage = 5.0f;
+#endif
     }
 
     if (sys.disk_model == DISK_VOLUMETRIC && g_weight > 0.0f) hit_g = g_accum / g_weight;
@@ -1281,9 +2585,164 @@ kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
         } else if (fate == 1) col = float3(0.03f);
         else if (fate == 4)   col = float3(0.10f, 0.12f, 0.16f);   // absorbed foreground
         else                  col = float3(0.01f, 0.01f, 0.02f);
+    } else if (sys.lens_mode == LENS_TIMEDELAY) {
+        // Light-travel-time map: |t| = flight time of the arriving photon
+        // along the traced path (geometric + Shapiro delay). The photon-ring
+        // echoes appear as nested equal-delay contours ~16 rs apart (the
+        // coordinate period of the photon orbit); the shadow interior shows
+        // the diverging delay of the frozen star. Log scale: the echo
+        // structure lives in the 10-100 rs decade, which an exponential
+        // saturation would crush into one hue.
+        float delay = max(-s.t, 0.0f);
+        float u = log2(1.0f + delay / 2.0f) / log2(65.0f);   // 128 rs -> 1.0
+        col = delay_map(u);
+        if (fate == 1)      col = float3(1.00f, 0.98f, 0.92f);      // horizon: t -> infinity
+        else if (fate == 0) col = float3(0.50f, 0.50f, 0.52f);      // budget exhausted
+        else if (fate == 4) col = float3(0.10f, 0.12f, 0.16f);      // absorbed foreground
+    } else if (sys.lens_mode == LENS_POLARIZATION) {
+        // Linear-polarization wheel. Hue = observed E-vector angle on screen
+        // measured from screen-right (the wheel coordinate is chi/pi, the
+        // 180°-periodic angle doubled away); value = polarization fraction,
+        // so unpolarized light reads as dark regardless of angle. Q/U come
+        // from the emission-weighted screen-anchored accumulation: every
+        // emission event compared its synchrotron E-direction with the SAME
+        // transported reference that started as screen-right at the camera,
+        // so no per-image frame reconstruction is needed. The angle uses a
+        // luminance weighting (per-channel Q/I ratios disagree where spectra
+        // tilt; the dominant channel should own the hue), the fraction stays
+        // per-luminance too — this is a diagnostic lens, not a Stokes render.
+        float3 lum_w = float3(0.299f, 0.587f, 0.114f);
+        float  Il = max(dot(col_accum, lum_w), 1e-9f);
+        float  Ql = dot(Q_accum, lum_w) / Il;
+        float  Ul = dot(U_accum, lum_w) / Il;
+        float  pf = clamp(sqrt(Ql * Ql + Ul * Ul), 0.0f, 1.0f);
+        // Degenerate-angle guard, TWO layers. (1) atan2(0,0) is an undefined
+        // input, and under MTLMathModeRelaxed the implementation makes no
+        // special-case accuracy promises — measured on Apple GPU it returns a
+        // value whose downstream cos() triple collapses the wheel to a
+        // UNIFORM GRAY for every unpolarized pixel, washing the whole lens
+        // out. (2) isnan() cannot be trusted under relaxed math either (the
+        // compiler may fold it to false), so the guard is a comparison on the
+        // clamped x-argument: max(|Ql|, 1e-30) with the sign of Ql keeps the
+        // exact quadrant for every DEFINED (Ql,Ul) and makes the (0,0) case
+        // return atan2(0, +1e-30) = 0 — zero measured polarization, any hue
+        // equally arbitrary, pinned to screen-right.
+        float xq = (Ql >= 0.0f) ? max(Ql, 1e-30f) : min(Ql, -1e-30f);
+        float  chi = 0.5f * atan2(Ul, xq);
+        float  xw  = fract(0.5f + chi / 3.14159265f);
+        float3 wheel = 0.5f + 0.5f * float3(
+            cos(6.2831853f * xw),
+            cos(6.2831853f * xw - 2.0943951f),
+            cos(6.2831853f * xw + 2.0943951f));
+        if      (fate == 1) col = float3(0.02f);                 // captured: no light
+        else if (fate == 4) col = float3(0.10f, 0.12f, 0.16f);   // absorbed foreground
+        else                col = wheel * (0.12f + 0.88f * pf);
     }
 
-    out.write(float4(col, 1.0f), pix);
+#if BH_TELEMETRY
+    // BH_FATE_DEBUG=1 diagnostic encoding (host forces replace-mode blending
+    // so the encoding is not smeared by temporal accumulation):
+    //   R = fate / 4   (0 budget-exhausted, 0.25 captured, 0.5 escaped,
+    //                   0.75 disk hit, 1.0 absorbed-in-foreground)
+    //   G = col_accum had a non-finite component (the emitter hunt)
+    //   B = final col non-finite
+    if (sys.debug_fate) {
+        col = float3(fate * 0.25f, dbg_stage / 6.0f, all_is_finite3(col) ? 0.0f : 1.0f);
+    }
+    // BH_FATE_DEBUG=2: R = fate/4 as above, G = dbg_stage/6, B = the ray's
+    // MINIMUM r over the whole trace (half-float, exact enough to tell a
+    // genuine horizon plunge from a capture test that should not have fired).
+    if (sys.debug_fate == 2) {
+        col = float3(fate * 0.25f, dbg_n / 4096.0f, dbg_minr);
+    }
+    // BH_FATE_DEBUG=3: R = |L| / 4, G = QC / 64, B = 8 + 4*p_r0 (launch
+    // constants — per-ray launch corruption shows up here directly; the +8
+    // offset keeps the encoded value positive through the output clamp).
+    if (sys.debug_fate == 3) {
+        col = float3(fabs(kerr.L) * 0.25f, kerr.QC / 64.0f, 8.0f + 4.0f * p_r0);
+    }
+    // BH_FATE_DEBUG=4: R = final r / 64, G = final theta / pi,
+    // B = 8 + 4*final p_r — where the trace actually ended.
+    if (sys.debug_fate == 4) {
+        col = float3(s.r / 64.0f, s.th / 3.14159265f, 8.0f + 4.0f * s.pr);
+    }
+    // BH_FATE_DEBUG=5/6: state at the first r<10 / r<5 crossing of the trace
+    // (R = r/16, G = 8+4*pr, B = 8+4*pth) — locates WHERE the trajectory
+    // diverges from the mirror's.
+    if (sys.debug_fate == 5) {
+        col = float3(dbg_r10 / 16.0f, 8.0f + 4.0f * dbg_pr10, 8.0f + 4.0f * dbg_pth10);
+    }
+    if (sys.debug_fate == 6) {
+        col = float3(dbg_r5 / 16.0f, 8.0f + 4.0f * dbg_pr5, 8.0f + 4.0f * dbg_pth5);
+    }
+    // BH_FATE_DEBUG=7/8: state after exactly 20 / 60 integrator steps
+    // (R = r/32, G = 8+4*pr, B = 8+4*pth) — lambda-anchored divergence
+    // localization.
+    if (sys.debug_fate == 7) {
+        col = float3(dbg_s20 / 32.0f, 8.0f + 4.0f * dbg_p20, 8.0f + 4.0f * dbg_q20);
+    }
+    if (sys.debug_fate == 8) {
+        col = float3(dbg_s60 / 32.0f, 8.0f + 4.0f * dbg_p60, 8.0f + 4.0f * dbg_q60);
+    }
+    // BH_FATE_DEBUG=9: R = wall-zone steps / 4096, G = total steps / 4096,
+    // B = min r — where the step budget actually goes.
+    if (sys.debug_fate == 9) {
+        col = float3(dbg_nwall / 4096.0f, dbg_n / 4096.0f, dbg_minr);
+    }
+    // BH_FATE_DEBUG=10: state at step 1199 (R = r/64, G = theta/pi,
+    // B = 8+4*p_th) — mid-flight snapshot of budget-starved rays.
+    if (sys.debug_fate == 10) {
+        col = float3(dbg_s60 / 64.0f, dbg_p60 / 3.14159265f, 8.0f + 4.0f * dbg_q60);
+    }
+    if (sys.debug_fate == 11) {
+        col = float3(dbg_ta / 3.14159265f, dbg_tb / 3.14159265f, 8.0f + 4.0f * dbg_tb);
+    }
+    if (sys.debug_fate == 12) {
+        col = float3(8.0f + 4.0f * dbg_tpb, dbg_ha * 1048576.0f, dbg_hb * 1048576.0f);
+    }
+    if (sys.debug_fate == 13) {   // 'D': full state after step 1200
+        col = dbg_D;
+    }
+    if (sys.debug_fate == 14) {   // 'E': full state after step 1201
+        col = dbg_E;
+    }
+    if (sys.debug_fate == 15) {   // 'F': full state after step 1202
+        col = dbg_F;
+    }
+    if (sys.debug_fate == 16) {   // 'G': rel, h_scale, dlam after step 1200
+        col = dbg_G;
+    }
+#endif
+
+    // rtTex is RGBA16Float: radiance above 65504 saturates to Inf in the
+    // texture write (col itself is finite fp32 here), poisons temporal
+    // accumulation and the EXR export, and turns into NaN in ACES (Inf/Inf).
+    // Clamp to a finite half value with headroom for blending. Physically
+    // inert: ACES is already flat (asymptote ~1.03) at this brightness.
+    // Non-finite sentinel, magnitude form (see the polarization renormalization
+    // note: under MTLMathModeRelaxed the compiler may fold isnan/isinf to
+    // constant false, so the guard must be a comparison NaN cannot pass —
+    // NaN fails "<" in both directions, making the negation true).
+    float col_max = max(max(fabs(col.x), fabs(col.y)), fabs(col.z));
+    if (!(col_max < 60000.0f)) col = float3(0.0f);
+    col = clamp(col, 0.0f, 60000.0f);
+
+    return float4(col, 1.0f);
+}
+
+kernel void raytrace(texture2d<float, access::write> out [[texture(0)]],
+                     texture2d<float, access::read> statsTex [[texture(1)]],
+                     texture2d<float, access::read> accumTex [[texture(2)]],
+                     constant CameraData& cam [[buffer(0)]],
+                     const device SimObject* objs [[buffer(1)]],
+                     constant ObjectsUniform& u_obj [[buffer(2)]],
+                     constant SystemUniforms& sys [[buffer(3)]],
+                     uint2 pix [[thread_position_in_grid]])
+{
+    uint w = out.get_width();
+    if (pix.x >= w || pix.y >= out.get_height()) return;
+    float4 ca = shade_pixel(pix, out, statsTex, accumTex, cam, objs, u_obj, sys);
+    if (ca.a > 0.0f) out.write(ca, pix);
 }
 
 // --- TEMPORAL ACCUMULATION ---
@@ -1311,9 +2770,25 @@ kernel void temporal_accum(texture2d<float, access::read> curTex [[texture(0)]],
     // Freshly created private textures have undefined contents; a NaN there
     // would persist forever. Sanitize before blending.
     if (any(isnan(prev)) || any(isinf(prev))) prev = cur;
+    // cur can still be non-finite (stale garbage, or a texture stage that was
+    // never sanitized): never let it enter the average.
+    if (any(isnan(cur)) || any(isinf(cur))) cur = prev;
+    if (any(isnan(cur)) || any(isinf(cur))) cur = float3(0.0f);
 
     if (sys.accum_mode == ACCUM_HOST_ALPHA) {
-        outTex.write(float4(mix(prev, cur, clamp(sys.accum_alpha, 0.0f, 1.0f)), 1.0f), pix);
+        outTex.write(float4(clamp(mix(prev, cur, clamp(sys.accum_alpha, 0.0f, 1.0f)),
+                                  0.0f, 60000.0f), 1.0f), pix);
+        return;
+    }
+
+    // First accumulation sample (host sets accum_alpha = 1.0): REPLACE, never
+    // blend. statsTex and prevTex are freshly created private textures with
+    // undefined contents here — seeding the Welford mean/variance from them
+    // poisons the entire export (the NaN sanitize above only catches
+    // non-finite garbage, not plausible-looking stale values).
+    if (sys.accum_mode == ACCUM_WELFORD && sys.accum_alpha >= 1.0f) {
+        statsTex.write(float4(0.0f, 1.0f, 0.0f, 0.0f), pix);
+        outTex.write(float4(clamp(cur, 0.0f, 60000.0f), 1.0f), pix);
         return;
     }
 
@@ -1337,7 +2812,7 @@ kernel void temporal_accum(texture2d<float, access::read> curTex [[texture(0)]],
     float d1 = lc - lp, d2 = lc - luma709(mean);
     float M2 = (N <= 1.0f) ? 0.0f : stats.x + d1 * d2;
     statsTex.write(float4(M2, N, 0.0f, 0.0f), pix);
-    outTex.write(float4(mean, 1.0f), pix);
+    outTex.write(float4(clamp(mean, 0.0f, 60000.0f), 1.0f), pix);
 }
 
 // --- POST-PROCESSING ---
@@ -1381,11 +2856,19 @@ kernel void post_process_suite(texture2d<float, access::read> inTex [[texture(0)
     uint w = outTex.get_width(); uint h = outTex.get_height();
     if (pix.x >= w || pix.y >= h) return;
 
+    // Diagnostic passthrough: BH_FATE_DEBUG encodes fate/mask into the color
+    // itself — any tonemapping would corrupt the readout.
+    if (sys.debug_fate) {
+        outTex.write(inTex.read(pix), pix);
+        return;
+    }
+
     float3 col = inTex.read(pix).rgb;
     float2 uv = (float2(pix) + 0.5f) / float2(w, h);
 
     // False-color lenses are display-referred: bypass the photographic chain.
-    if (sys.lens_mode == LENS_RING_ORDER || sys.lens_mode == LENS_REDSHIFT) {
+    if (sys.lens_mode == LENS_RING_ORDER || sys.lens_mode == LENS_REDSHIFT ||
+        sys.lens_mode == LENS_TIMEDELAY || sys.lens_mode == LENS_POLARIZATION) {
         outTex.write(float4(srgb_to_linear(max(col, 0.0f)), 1.0f), pix);
         return;
     }
