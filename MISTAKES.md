@@ -4,6 +4,18 @@ Evidence log, newest first. Each entry records what happened, the root cause,
 the consequence and the prevention. The bracketed tag names the root-cause
 family.
 
+## 2026-12-19 [identity] Squash merge recorded the wrong author email
+
+- **What happened:** PR 11 merged to main as a6ed203 under the wrong author
+  address. The PR commit also carried a wrong one.
+- **Root cause:** GitHub picks the author email of a squash merge from the
+  account settings, not from local git config. Amending a commit keeps its
+  original author.
+- **Consequence:** main was rewritten and force-pushed as 6da904f. The code did
+  not change. The old commits stay reachable by hash on GitHub for a while.
+- **Prevention:** Check `git log --format='%ae'` on the branch before pushing,
+  and the account's commit email before a squash merge.
+
 ## 2026-12-19 [precision] fp64 tests hid fp32 failures in the Kerr integrator
 
 - **What happened:** PR 11 at f4e181d drew speckles and a dark arc on

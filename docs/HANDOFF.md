@@ -56,8 +56,7 @@ glfw/glm built into a `/tmp/toolchain` prefix) exists in the project memory;
 the general recipe above is what a fresh machine should try first. There is
 no offline `metal` toolchain on the dev machine — every launch compiles
 `shaders/geodesic.metal` at runtime, which costs a one-time compile per
-launch and is why `MTLLibraryOptimizationLevelSpeed` is set via a
-documented ordinal cast in `src/main.mm`.
+launch.
 
 ## 4. Key files
 
@@ -65,9 +64,8 @@ documented ordinal cast in `src/main.mm`.
 |---|---|
 | `shaders/geodesic.metal` (~3200 lines) | The whole GPU physics: Kerr-Newman RK4 tracer with null-constraint monitor + rescue, MP binary tracer (Dormand-Prince 5(4)), polarization transport, observer motion, lenses, per-pixel `shade_pixel()` + thin entry kernel |
 | `src/main.mm` | App, runtime shader compile, camera paths, QA/bench/headless/export env plumbing |
-| `tests/validate_physics.py` | The 41-test fp64 mirror suite. The mirrors (`trace_hmon`, `mp_trace_dp45`, `trace_polar`, …) are the SPEC, not just tests |
+| `tests/validate_physics.py` | The 42-test fp64 mirror suite. The mirrors (`trace_hmon`, `mp_trace_dp45`, `trace_polar`, …) are the SPEC, not just tests |
 | `RENDERING_INVARIANTS.md` | **Read before touching the shader.** Every invariant that was paid for, incl. §8b/§8c field notes |
-| `docs/FINAL_RUN.md` | The ordered runbook used for the final verification pass |
 | `scripts/regress.sh`, `tests/exr_read.py`, `scripts/benchmark.sh` | Golden-image regression (byte-exact by default), standalone nonstandard-EXR decoder, GPU benchmark |
 
 ## 5. Invariants that must never be broken

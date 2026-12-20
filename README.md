@@ -220,11 +220,10 @@ metal_blackhole/
 │   ├── benchmark.sh             # GPU frame-time harness across the scene matrix
 │   └── regress.sh               # Golden-image regression harness (byte-exact diffing)
 ├── tests/
-│   ├── validate_physics.py      # 41-test physics validation suite (fp64 shader mirror)
+│   ├── validate_physics.py      # 42-test physics validation suite (fp64 shader mirror)
 │   └── exr_read.py              # EXR decoder + diff CLI (port of the in-suite decoder)
 ├── docs/
-│   ├── HANDOFF.md               # Campaign summary, verification gates, invariant contract
-│   └── FINAL_RUN.md             # Ordered runbook for the final verification pass
+│   └── HANDOFF.md               # Campaign summary, verification gates, invariant contract
 ├── libs/imgui/                  # Dear ImGui (vendored)
 ├── RENDERING_INVARIANTS.md      # Critical shader invariants & lessons learned — read before touching the shader
 ├── CMakeLists.txt
