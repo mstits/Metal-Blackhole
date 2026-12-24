@@ -1,10 +1,56 @@
-# Handoff — 22-Loop Correctness & Performance Campaign
+# Maintenance handoff
 
-This document is the handoff contract for the work done between the
-`Add optional closed-form (Gralla-Lupsasca) geodesics (#10)` baseline and the
-current tree. It tells a new maintainer (human or automated) what changed,
-what was verified, what is deliberately NOT fixed, and which invariants must
-never be broken.
+## Branch and build verification
+
+On 2026-12-24 UTC, [Metal-Blackhole](https://github.com/mstits/Metal-Blackhole)
+advertised one branch, `main`. Local `main` and `origin/main` both pointed to
+[`b9a3931`](https://github.com/mstits/Metal-Blackhole/commit/b9a3931995af8488b5a18657fe22ec3467ae2f80)
+before this documentation update. Git found zero commits ahead or behind and
+no unmerged local or remote branches. No merge commit was needed.
+`origin/HEAD` is a symbolic reference to `origin/main`.
+
+### Changes and evidence
+
+| Revision | What changed | Verification |
+| --- | --- | --- |
+| `10a6fa0` | Starting revision | The physics suite passed 206 checks across 42 groups. Eight local reference images were recorded before the window changes. |
+| `b678af9` | Headless runs hide the GLFW window and skip menu bar activation. Optional background QA pauses 100 ms per frame. | All eight scenes matched the earlier captures at zero tolerance. During three spot checks, macOS reported no visible renderer window and the app did not have focus. |
+| `b9a3931` | The shader build retries with the default Metal toolchain. The regression script reports renderer errors and checks reference writes. | The Release build succeeded. The shader library matched the previously verified binary byte for byte. All 2,880,000 thin-disk RGB samples matched. Simulated renderer failure and missing capture both failed the test as expected. With offline tools unavailable, the script removed a stale library and selected runtime compilation. |
+
+The eight scenes covered both disk models, polarization, time delay, ring
+order, the binary and two observer motions. The comparisons used local
+captures from the same Mac. They show that the window changes preserved
+rendered output. The physics suite checks the numerical model separately.
+The build-script update received a single-scene check. The full physics and
+eight-scene suites were not repeated after that update.
+
+### Recheck branch coverage
+
+Run these commands from the repository root with `main` checked out. The
+fetch updates remote-tracking references without changing working files.
+
+```bash
+git fetch origin '+refs/heads/*:refs/remotes/origin/*'
+git ls-remote --heads origin
+git rev-list --left-right --count main...origin/main
+git branch --all --no-merged main
+```
+
+The counts show local-only and remote-only commits, respectively. Two zeros
+mean the tips agree. The last command lists branches with commits outside
+local `main`. Compare those names with the live GitHub branch list because
+local tracking references can remain after a branch is deleted.
+
+See [Building](../README.md#building) for the Release build and the
+[QA guide](QA.md) for hidden captures, reference images and test commands.
+
+---
+
+## Historical campaign — 22 correctness and performance loops
+
+The sections below describe the work from the closed-form geodesics
+baseline (#10) through the physics and rendering campaign (#11). The
+benchmark numbers and validation results refer to that campaign.
 
 ## 1. What happened here, in one paragraph
 

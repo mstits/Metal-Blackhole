@@ -2,7 +2,7 @@
 
 Explore how gravity bends light around a rotating, charged black hole or a pair of black holes. Metal Blackhole traces light rays in real time on Apple Silicon. Switch between a thin disk and a plasma torus, then press **L** to see photon rings, redshift, light travel time and polarization.
 
-[Build and run](#building) · [Controls](#controls) · [Capture a frame](docs/QA.md#capture-a-frame) · [Run the tests](#validation)
+[Build and run](#building) · [Controls](#controls) · [Capture a frame](docs/QA.md#capture-a-frame) · [Run the tests](#validation) · [Verification history](docs/HANDOFF.md#branch-and-build-verification)
 
 <img width="1312" height="940" alt="Metal Blackhole simulation and interactive controls" src="https://github.com/user-attachments/assets/98ee9e2e-913c-41ba-a067-f5cb44b1712f" />
 
@@ -227,7 +227,7 @@ Metal-Blackhole/
 │   └── exr_read.py              # EXR decoder + diff CLI (port of the in-suite decoder)
 ├── docs/
 │   ├── QA.md                    # Headless captures, regression checks and environment variables
-│   └── HANDOFF.md               # Campaign summary, verification gates, invariant contract
+│   └── HANDOFF.md               # Branch checks, verification history and rendering invariants
 ├── libs/imgui/                  # Dear ImGui (vendored)
 ├── RENDERING_INVARIANTS.md      # Critical shader invariants & lessons learned — read before touching the shader
 ├── CMakeLists.txt
