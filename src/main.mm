@@ -2214,8 +2214,13 @@ void keyCallback(GLFWwindow *w, int key, int /*scancode*/, int action, int /*mod
 }
 
 int main() {
+  // Keep offscreen tests from activating the app or taking keyboard focus.
+  headless = getenv("BH_HEADLESS") != nullptr;
+  if (headless) glfwInitHint(GLFW_COCOA_MENUBAR, GLFW_FALSE);
   if (!glfwInit()) return -1;
   glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+  // Offscreen renders never present a drawable, so keep their window hidden.
+  if (headless) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
   GLFWwindow *window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "Metal Blackhole", nullptr, nullptr);
   if (!window) { std::cerr << "Failed to create GLFW window" << std::endl; glfwTerminate(); return 1; }
   glfwSetMouseButtonCallback(window, mouseCallback);
@@ -2227,7 +2232,6 @@ int main() {
   // exits at frame 100. BH_ELEV/BH_AZIM/BH_SPIN/BH_CHARGE/BH_LENS override state.
   qaMode = getenv("BH_QA") != nullptr;
   benchMode = getenv("BH_BENCH") != nullptr;
-  headless = getenv("BH_HEADLESS") != nullptr;
   if (const char* e = getenv("BH_ELEV"))   camera.elevation = std::clamp((float)atof(e), 0.05f, PI_F - 0.05f);
   if (const char* e = getenv("BH_AZIM"))   camera.azimuth = (float)atof(e);
   if (const char* e = getenv("BH_SPIN"))   g_sim.blackHoleSpin = std::clamp((float)atof(e), -1.0f, 1.0f);
@@ -2314,10 +2318,13 @@ int main() {
   objects.push_back(s7); objects.push_back(s8);
   objects.push_back(bh);
   MetalEngine engine(window, objects);
+  // Leave GPU time for interactive work during background QA runs.
+  const bool backgroundQA = headless && qaMode && !benchMode && getenv("BH_BACKGROUND_QA");
   while (!glfwWindowShouldClose(window)) {
     glfwPollEvents();
     engine.render((int)objects.size());
     engine.servicePendingExports();
+    if (backgroundQA) [NSThread sleepForTimeInterval:0.1];
     if (seqFrames > 0 && frameCount >= 2) {
       // One still-pipeline frame per loop iteration. The live render above
       // keeps the uniform buffers fresh (N-body, path pose, exposure) and

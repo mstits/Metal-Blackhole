@@ -253,6 +253,12 @@ QA/scripting hooks (environment variables): `BH_QA=1` renders 100 frames, captur
   residual telemetry — encodings documented inline in `geodesic.metal`'s
   output block), `BH_HEADLESS=1` (render offscreen into a private texture: captures work with the display asleep or locked, and the render size is pinned to 1200×800 regardless of the display's scale factor, so pixel-level regression captures are deterministic), `BH_SHOT_DIR` override state for reproducible captures. Captures report the peak linear value and the display's EDR headroom. All numeric env inputs are clamped before they reach the renderer. `BH_BENCH=1` instead runs a 150-frame timing pass (30-frame warmup discarded, serialized command buffers) and prints one machine-parseable `BENCH` line — `scripts/benchmark.sh` sweeps the whole scene matrix with it.
 
+Headless runs keep the window hidden. To reduce GPU use while you work, run
+`BH_BACKGROUND_QA=1 taskpolicy -b bash scripts/regress.sh` with existing
+reference images. This gives the suite background priority and adds a 100 ms
+pause per frame in headless QA mode. Interactive rendering and benchmarks
+are unaffected by the pause.
+
 ---
 
 ## Building
