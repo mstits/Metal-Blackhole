@@ -44,9 +44,9 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 REF="${BH_REGRESS_REF:-./regress_ref}"
-ACT=$(mktemp -d)
+ACT=$(mktemp -d) || exit 1
 trap 'rm -rf "$ACT"' EXIT
-mkdir -p "$REF"
+mkdir -p "$REF" || exit 1
 if [ "$UPDATE" = 1 ]; then
     echo "Recording references into $REF ..."
 fi
@@ -70,8 +70,13 @@ for spec in "${SCENES[@]}"; do
     key="${spec%%|*}"
     envs="${spec#*|}"
     if [ -n "$ONLY" ] && [[ "$key" != *"$ONLY"* ]]; then continue; fi
-    env BH_QA=1 BH_HEADLESS=1 BH_STAMP="$key" BH_SHOT_DIR="$ACT" \
-        BH_EXR=1 $envs "$BIN" >/dev/null 2>&1
+    if ! env BH_QA=1 BH_HEADLESS=1 BH_STAMP="$key" BH_SHOT_DIR="$ACT" \
+        BH_EXR=1 $envs "$BIN" >"$ACT/render.log" 2>&1; then
+        echo "FAIL $key (renderer exited with an error)"
+        tail -n 12 "$ACT/render.log" >&2
+        fail=$((fail+1))
+        continue
+    fi
     # The capture filename carries the 1-based frame count (QA frame 90 ->
     # ..._91.exr); resolve it by glob so a frame-index change can't skip
     # the whole matrix (this bit us on the first real run).
@@ -83,7 +88,7 @@ for spec in "${SCENES[@]}"; do
         continue
     fi
     if [ "$UPDATE" = 1 ]; then
-        cp "$got" "$ref"
+        cp "$got" "$ref" || exit 1
         echo "RECORD $key"
         pass=$((pass+1))
         continue

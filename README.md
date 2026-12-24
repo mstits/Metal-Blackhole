@@ -1,7 +1,10 @@
 # Metal Blackhole
 
-A high-fidelity, real-time black hole visualization and learning tool for Apple Silicon via the Metal API. The engine integrates exact null geodesics per pixel in two different spacetimes — a single Kerr-Newman hole and an exact **Majumdar-Papapetrou binary** — renders either a Novikov-Thorne thin disk or an optically-thin plasma torus with full covariant radiative transfer, outputs true HDR on XDR displays, and includes a set of toggleable **learning lenses** — the same alternative visualizations researchers use in papers (photon-ring image orders, redshift maps, checkerboard lensing skies, EHT beam convolution) — validated against an fp64 analytic-GR suite (42 tests, 206 checks).
-<img width="1312" height="940" alt="blackhole_screenshot" src="https://github.com/user-attachments/assets/98ee9e2e-913c-41ba-a067-f5cb44b1712f" />
+Explore how gravity bends light around a rotating, charged black hole or a pair of black holes. Metal Blackhole traces light rays in real time on Apple Silicon. Switch between a thin disk and a plasma torus, then press **L** to see photon rings, redshift, light travel time and polarization.
+
+[Build and run](#building) · [Controls](#controls) · [Capture a frame](docs/QA.md#capture-a-frame) · [Run the tests](#validation)
+
+<img width="1312" height="940" alt="Metal Blackhole simulation and interactive controls" src="https://github.com/user-attachments/assets/98ee9e2e-913c-41ba-a067-f5cb44b1712f" />
 
 ---
 
@@ -206,7 +209,7 @@ with `Σ = r² + a²cos²θ`, `Δ = r² − r + a² + Q²`, and `E = −1` for c
 ## Project Structure
 
 ```
-metal_blackhole/
+Metal-Blackhole/
 ├── src/
 │   └── main.mm                  # Metal engine, ImGui panel, overlays, N-body scene
 ├── shaders/
@@ -218,11 +221,12 @@ metal_blackhole/
 ├── scripts/
 │   ├── build_metallib.sh        # Offline shader precompilation (relaxed math, both paths)
 │   ├── benchmark.sh             # GPU frame-time harness across the scene matrix
-│   └── regress.sh               # Golden-image regression harness (byte-exact diffing)
+│   └── regress.sh               # Golden-image regression harness (exact RGB sample comparison)
 ├── tests/
 │   ├── validate_physics.py      # 42-test physics validation suite (fp64 shader mirror)
 │   └── exr_read.py              # EXR decoder + diff CLI (port of the in-suite decoder)
 ├── docs/
+│   ├── QA.md                    # Headless captures, regression checks and environment variables
 │   └── HANDOFF.md               # Campaign summary, verification gates, invariant contract
 ├── libs/imgui/                  # Dear ImGui (vendored)
 ├── RENDERING_INVARIANTS.md      # Critical shader invariants & lessons learned — read before touching the shader
@@ -246,41 +250,26 @@ metal_blackhole/
 | **P** | Capture screenshot (PPM) |
 | **Escape** | Quit |
 
-QA/scripting hooks (environment variables): `BH_QA=1` renders 100 frames, captures frame 90 (override with `BH_FATE_FRAME`), and exits; `BH_ELEV`, `BH_AZIM`, `BH_SPIN`, `BH_CHARGE`, `BH_LENS`, `BH_BEAMING`, `BH_OBSMODE` (0 static / 1 circular orbit / 2 radial infall / 3 radial outflow), `BH_OBSBETA` (v/c, clamped to [0, 0.99]; modes 2–3 use it directly, mode 1 derives β from the exact circular-orbit condition at the camera's radius — except in the MP-binary scene, where mode 1 falls back to azimuthal drift at this speed), `BH_OVERLAYS=mcfg`, `BH_MODEL` (0 thin / 1 volumetric), `BH_ALPHA`, `BH_ABSORB`, `BH_JETS`, `BH_NOEDR`, `BH_NODISK` (bare-geodesic renders — the silhouette the fp64 mirror compares against), `BH_BINARY=<separation>`, `BH_M2`, `BH_PROJ` (0/1/2), `BH_RADIUS` (in units of `r_s`, clamped to [1.05, 2000]), `BH_ROUT` (escape radius), `BH_ANALYTIC` (Gralla-Lupsasca closed-form path), `BH_POL` (polarization transport; implied by the LENS_POLARIZATION lens and forces the RK4 tracer), `BH_SEQ` (export N still-pipeline frames as seq_%04d.exr; `BH_SEQ_SPP`, `BH_SEQ_W`/`BH_SEQ_H` control quality; disables `BH_QA`), `BH_PATH` (1 orbit / 2 dolly-in / 3 plunge) with `BH_PATH_PLAY`, `BH_PATH_PERIOD`, `BH_STAMP` (deterministic capture filename stem for `scripts/regress.sh`), `BH_EXR`, `BH_PANO`, `BH_PANO_W`, `BH_STILL`, `BH_STILL_W`, `BH_STILL_H`, `BH_REFINE_TOL` (clamped to [1e-4, 0.5]), `BH_FATE_DEBUG=1` (diagnostic fate map: R = ray fate/4 — 0 budget-exhausted, 0.25 captured, 0.5 escaped, 0.75 disk hit, 1.0 absorbed — G = first non-finite stage/6 in the Kerr path, whirl crossings/8 in the MP-binary path, B = final non-finite; UI suppressed, replace-mode blending). Extended probe modes replace R/G/B
-  with per-ray telemetry at a chosen step or the final state (mode `2`: fate +
-  step count + minimum r; modes `3`–`9` and `A`–`G`: conserved quantities,
-  step-20/60/1199/1200-1202 snapshots, wall-zone step counts, h_scale and
-  residual telemetry — encodings documented inline in `geodesic.metal`'s
-  output block), `BH_HEADLESS=1` (render offscreen into a private texture: captures work with the display asleep or locked, and the render size is pinned to 1200×800 regardless of the display's scale factor, so pixel-level regression captures are deterministic), `BH_SHOT_DIR` override state for reproducible captures. Captures report the peak linear value and the display's EDR headroom. All numeric env inputs are clamped before they reach the renderer. `BH_BENCH=1` instead runs a 150-frame timing pass (30-frame warmup discarded, serialized command buffers) and prints one machine-parseable `BENCH` line — `scripts/benchmark.sh` sweeps the whole scene matrix with it.
-
-Headless runs keep the window hidden. To reduce GPU use while you work, run
-`BH_BACKGROUND_QA=1 taskpolicy -b bash scripts/regress.sh` with existing
-reference images. This gives the suite background priority and adds a 100 ms
-pause per frame in headless QA mode. Interactive rendering and benchmarks
-are unaffected by the pause.
+For scripted camera paths, diagnostic lenses and offscreen captures, see the [command-line guide](docs/QA.md).
 
 ---
 
 ## Building
 
-### Requirements
-- macOS with Apple Silicon (M1–M4)
-- `cmake` ≥ 3.16
-- `glfw` and `glm` (via Homebrew or vcpkg)
-- Xcode (for precompiled `.metallib`; optional — falls back to runtime compilation)
+Use an Apple Silicon Mac with the Xcode Command Line Tools or Xcode, CMake 3.16 or newer, GLFW 3.3 or newer and GLM. The validation scripts also need Python 3.
 
-### Build & Run
+From the repository root, install the dependencies with Homebrew and build the Release configuration.
+
 ```bash
 brew install cmake glfw glm
-
-mkdir build && cd build
-cmake ..
-make
-
-./MetalBlackhole
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+./build/MetalBlackhole
 ```
 
-Shader edits are dependency-tracked: `make` refreshes the `.metallib` **and** the runtime-compile fallback copies.
+The last command opens the interactive window. Drag to orbit, scroll to zoom and press **Esc** to quit. For a [single offscreen capture](docs/QA.md#capture-a-frame), skip the last command.
+
+After editing the shader or its shared header, run `cmake --build build` again. CMake refreshes the shader sources beside the executable. The build tries the macOS SDK first, then the default Metal toolchain. If neither is available, the app compiles the shader at launch. A shader source error still fails the build when the offline compiler is available.
 
 ---
 
@@ -305,21 +294,15 @@ Spin and charge are jointly clamped to `a² + Q² ≤ 1` (no silent naked-singul
 
 ## Validation
 
+Build first to include the GPU checks in tests 31 and 42. Without `build/MetalBlackhole`, the suite skips the rendered shadow comparison and the final ray-budget checks. A full run on the tested Mac passed 206 checks across 42 test groups.
+
 ```bash
 python3 tests/validate_physics.py
-# Expected: every check passes (0 failed). The pass count is dynamic —
-# several checks run inside loops over parameter grids — so there is no
-# fixed number to quote. Without the built app the end-to-end TEST 31
-# (rendered shadow boundary) skips itself; everything else is a pure fp64
-# mirror: polarization algebra (TEST 32), transport integration incl. the
-# spatial-reprojection Case E (TEST 33), relativistic observer motion
-# (TEST 34), error-controlled MP integration (TEST 35), the Kerr
-# null-constraint monitor + rescue (TEST 36), the polar-cap azimuth
-# quadrature (TEST 37), the Wien-covariance star tint (TEST 38), the star
-# sprite anti-moiré structure (TEST 39), the budget second wind (TEST 40),
-# the critical capture parameter b_c for spin + charge (TEST 41),
-# and fp32 conditioning of the wall and residual (TEST 42).
 ```
+
+Look for `0 failed` and check the log for skipped tests. For a lower GPU load while working, use `BH_BACKGROUND_QA=1 taskpolicy -b python3 tests/validate_physics.py`.
+
+The [image regression guide](docs/QA.md#compare-rendered-images) covers all eight scenes, how to record trusted references and how to interpret an exact match.
 
 The suite mirrors the shader integrator in double precision (same ZAMO Kerr-Newman tetrad, same Hamiltonian RHS, same adaptive controller) and verifies it against closed-form GR:
 
@@ -328,7 +311,7 @@ The suite mirrors the shader integrator in double precision (same ZAMO Kerr-Newm
 | 1 | Kerr **and** Kerr-Newman horizons, extremal RN | closed form |
 | 2 | BPT ISCO, prograde **and retrograde** branches (9M limit) | BPT 1972 |
 | 3 | Photon-sphere instability — a genuinely dynamical test | null geodesic condition |
-| 4 | Capture boundary bisection: `|L| = √27/2` to 1e-6 | critical impact parameter |
+| 4 | Capture boundary bisection: `\|L\| = √27/2` to 1e-6 | critical impact parameter |
 | 5 | **Exact Darwin deflection** at b = 3…10 rs to ~1e-5 (through periapsis) | Darwin 1959 quadrature |
 | 6 | RN photon sphere + traced RN capture cross-section | closed form |
 | 7 | **End-to-end Doppler sign**: approaching limb g>1 from first principles | catches inversion bugs |
@@ -362,7 +345,7 @@ The suite mirrors the shader integrator in double precision (same ZAMO Kerr-Newm
 | 38 | **Wien covariance (star Doppler tint)**: the chromatic law behind the sky's `T → D·T` shift — B_ν(D·T)(ν) = D³·B_ν(T)(ν/D) exact to 1e-11 over a T/D/ν grid; the blue/red radiance ratio strictly increases with D (approaching = bluer) for any photosphere; the frequency-integrated spectrum scales as D⁴ — the tint and the bolometric factor are two halves of one law | Planck-law identity |
 | 39 | **Star sprites (anti-moiré structure)**: the procedural stars are smooth Gaussian sprites (hashed sub-cell centers) accumulated over the 27-cell neighborhood instead of binary cell hits. Structure verified with a synthetic single-star field: continuity across a cell face (bounded gradient vs the old full-peak block step), both-side visibility at the face, exactly-once accumulation vs the analytic sprite, and isotropy on a circle crossing the grid (constant to roundoff vs the old step function) | synthetic-field structure |
 | 40 | **Kerr budget second wind**: the step budget (1200) doubles at most twice (to 4800) for any ray that reaches it unbroken, and budget-exhausted rays no longer render as sky at the undeflected direction — foreground emission only, matching the MP branch's convention. Verified on the actual fate-0 family (pole-skimming rays, which the controller starves near the BL pole): the straggler band exists at the shipped step scale, the extension strictly increases the resolved count, the still-exhausted deep band confines itself to the smallest miss distances, and rays terminating inside the first budget are bit-identical under the extension | fate-boundary bisection-free pole-dip sweep + bit-neutrality |
-| 41 | **Critical capture parameter b_c for spinning AND charged holes**: the unstable photon orbit's b = |L| from a 2D Newton double-root solve of the radial potential R = P² − Δ(L−aE)² (no transcribed closed forms — continuation from the Schwarzschild seed; reproduces r_ph = 1.5 rs, b_c = 3√3/2 exactly, and the Reissner-Nordström closed form at a=0, Q≠0), cross-checked branch-by-branch (prograde/retrograde) against the mirror tracer's bisected capture boundary with the conserved L taken from zamo_init — the whole conserved-quantity chain including the charge terms in Δ, unpinned for Q ≠ 0 until now | double-root Newton + tracer bisection, subextremal only |
+| 41 | **Critical capture parameter b_c for spinning AND charged holes**: the unstable photon orbit's b = \|L\| from a 2D Newton double-root solve of the radial potential R = P² − Δ(L−aE)² (no transcribed closed forms — continuation from the Schwarzschild seed; reproduces r_ph = 1.5 rs, b_c = 3√3/2 exactly, and the Reissner-Nordström closed form at a=0, Q≠0), cross-checked branch-by-branch (prograde/retrograde) against the mirror tracer's bisected capture boundary with the conserved L taken from zamo_init — the whole conserved-quantity chain including the charge terms in Δ, unpinned for Q ≠ 0 until now | double-root Newton + tracer bisection, subextremal only |
 | 42 | **fp32 conditioning**: the polar-wall angle evaluated with every operation rounded to fp32 matches fp64 to 1e-6 (the textbook root is the failing control), the null residual stays small where p_r and p_θ turn together, and the app itself leaves at most 100 of 960,000 rays unresolved at a = 0.9 | fp32 rounding + app fate map |
 
 ---

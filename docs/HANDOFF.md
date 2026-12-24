@@ -42,21 +42,13 @@ trust, not from the change under test).
 
 ## 3. Build
 
-Apple Silicon macOS, Xcode CLT only (no full Xcode needed):
+Follow the [Release build instructions](../README.md#building) from the
+repository root. CMake stages the runtime shader sources and attempts to
+build `geodesic.metallib`. The startup log reports whether the app loaded
+the precompiled library. Diagnostic fate probes compile from source.
 
-```sh
-# runtime shader compilation is the default path — no offline metallib needed
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   # add -DCMAKE_PREFIX_PATH if deps are in a custom prefix
-cmake --build build
-./build/MetalBlackhole
-```
-
-A build recipe for this specific machine (cmake bootstrapped from source,
-glfw/glm built into a `/tmp/toolchain` prefix) exists in the project memory;
-the general recipe above is what a fresh machine should try first. There is
-no offline `metal` toolchain on the dev machine — every launch compiles
-`shaders/geodesic.metal` at runtime, which costs a one-time compile per
-launch.
+See the [QA guide](QA.md) for a single hidden capture, lower-load test runs
+and per-machine reference images.
 
 ## 4. Key files
 
