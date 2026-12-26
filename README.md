@@ -109,7 +109,9 @@ For a single hole the host limits charge so that `(a/M)² + (Q/M)² ≤ 1`.
 
 ## Validation
 
-Build first to include the GPU checks in tests 31 and 42. Without `build/MetalBlackhole`, the suite skips the rendered shadow comparison and the final ray-budget checks. A full run on the tested Mac passed 206 checks across 39 groups (IDs 1–27 and 31–42).
+**[2026-12-26 Release results](docs/VALIDATION.md#full-run-2026-12-26)** · 206 physics checks passed across 39 groups, with no failures or skips. All eight scenes matched their saved references exactly.
+
+Build first to include the GPU checks in tests 31 and 42. Without `build/MetalBlackhole`, the suite skips the rendered shadow comparison and the final ray-budget checks.
 
 ```bash
 python3 tests/validate_physics.py

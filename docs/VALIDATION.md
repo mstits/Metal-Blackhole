@@ -1,8 +1,8 @@
 # Physics validation
 
-[Run the suite](../README.md#validation) · [Image comparisons](QA.md#compare-rendered-images) · [Recorded results](HANDOFF.md#branch-and-build-verification)
+[Run the suite](../README.md#validation) · [Image comparisons](QA.md#compare-rendered-images) · [Recorded results](#full-run-2026-12-26)
 
-The [test script](../tests/validate_physics.py) prints 39 numbered groups. IDs 28–30 are absent. The IDs below match the log, so a failure in test 31 can be located directly. A group can run several checks. The recorded full run contains 206 passing checks.
+The [test script](../tests/validate_physics.py) prints 39 numbered groups. IDs 28–30 are absent. The IDs below match the log, so a failure in test 31 can be located directly. A group can run several checks.
 
 | When investigating | Start with | What else to check |
 | --- | --- | --- |
@@ -12,6 +12,33 @@ The [test script](../tests/validate_physics.py) prints 39 numbered groups. IDs 2
 | Streaks or unresolved rays | 17, 36–37, 40, 42 | Inspect the single-precision checks and the actual GPU fate map. |
 
 **Coverage depends on the executable.** Test 31 uses the app to measure the shadow. Test 42 runs single-precision arithmetic checks and uses the app for its last two ray counts. Look for skips in the log even when the process succeeds. These tests do not exercise the interactive window, display calibration or every export format.
+
+## Full run 2026-12-26
+
+Tested [`f51ade1`](https://github.com/mstits/Metal-Blackhole/commit/f51ade1ca464550743087e257d0de7c46d12f171) in Release mode on an Apple M4 Max running macOS 27.3.1 with Python 3.15.3. The physics suite ran first, followed by the image comparisons. Both used macOS background priority and `BH_BACKGROUND_QA=1`. Timing from this run is unsuitable for benchmarking.
+
+### Physics
+
+**206 checks passed across all 39 groups. No failures or skips.** The log included both sets of GPU probes.
+
+| GPU check | Observed result | Acceptance limit |
+| --- | --- | --- |
+| 31 · Shadow boundary | Largest absolute difference across 10 edge measurements was 1.26 pixels | 2.5 pixels |
+| 42 · Spin 0.9, elevation 1.10 rad | 3 of 960,000 rays exhausted the integration budget | At most 100 |
+| 42 · Spin 0.9, elevation 1.45 rad | 0 of 960,000 rays exhausted the integration budget | At most 100 |
+
+### Image regression
+
+**8 of 8 scenes matched at zero tolerance.** Each 1200 × 800 frame contributed 2,880,000 decoded RGB samples. Across all 23,040,000 samples the maximum absolute difference was zero.
+
+| Scenes | Matches | Differing samples |
+| --- | ---: | ---: |
+| `disk-thin`, `disk-vol` | 2/2 | 0 |
+| `pol-wheel`, `timedelay`, `ringorder` | 3/3 | 0 |
+| `mp-binary` | 1/1 | 0 |
+| `obs-orbit`, `obs-infall` | 2/2 | 0 |
+
+The [regression harness](../scripts/regress.sh) compared fresh captures against the same Mac's existing EXRs recorded at `10a6fa0`. All eight reference files retained their original SHA-256 checksums. This establishes agreement with those images on this machine. The numerical checks above independently test the physics.
 
 ## Test index
 

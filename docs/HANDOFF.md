@@ -29,13 +29,14 @@ no unmerged local or remote branches. No merge commit was needed.
 | `b678af9` | Headless runs hide the GLFW window and skip menu bar activation. Optional background QA pauses 100 ms per frame. | All eight scenes matched the earlier captures at zero tolerance. During three spot checks, macOS reported no visible renderer window and the app did not have focus. |
 | `b9a3931` | The shader build retries with the default Metal toolchain. The regression script reports renderer errors and checks reference writes. | The Release build succeeded. The shader library matched the previously verified binary byte for byte. All 2,880,000 thin-disk RGB samples matched. Simulated renderer failure and missing capture both failed the test as expected. With offline tools unavailable, the script removed a stale library and selected runtime compilation. |
 | `3937c27` | Documentation baseline for the architecture audit. | The hidden thin-disk example reproduced both the PPM and EXR byte for byte. The orbit example produced three distinct 512 × 288 EXRs with finite RGB samples. |
+| `f51ade1` | Full Release verification on 2026-12-26 UTC | [206 physics checks passed with no skips and all eight images matched at zero tolerance](VALIDATION.md#full-run-2026-12-26). |
 
 The eight scenes covered both disk models, polarization, time delay, ring
 order, the binary and two observer motions. The comparisons used local
 captures from the same Mac. They show that the window changes preserved
 rendered output. The physics suite checks the numerical model separately.
-The build-script update received a single-scene check. The full physics and
-eight-scene suites were not repeated after that update.
+The full run at `f51ade1` extends the initial single-scene check of the
+build-script update to all eight scenes and the complete physics suite.
 
 ### Recheck branch coverage
 
