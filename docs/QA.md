@@ -7,22 +7,60 @@ Run these commands from the repository root after the [Release build](../README.
 This example renders a thin disk around a spinning black hole. It writes a display image and a scene-linear EXR without opening a visible window.
 
 ```bash
-mkdir -p build/captures
+shots=$(mktemp -d "$PWD/build/captures.XXXXXX") || exit 1
+echo "$shots"
 BH_HEADLESS=1 BH_QA=1 BH_BACKGROUND_QA=1 BH_EXR=1 \
-  BH_SPIN=0.9 BH_MODEL=0 BH_STAMP=thin BH_SHOT_DIR="$PWD/build/captures" \
+  BH_SPIN=0.9 BH_MODEL=0 BH_STAMP=thin BH_SHOT_DIR="$shots" \
   taskpolicy -b ./build/MetalBlackhole
 ```
 
-Look for `bh_thin_91.ppm` and `bh_thin_91.exr` in `build/captures/`. The app schedules the capture at frame 90, writes it on the next frame and exits at frame 100. Reusing the same stamp and directory replaces the previous capture.
+Look for `bh_thin_91.ppm` and `bh_thin_91.exr` in the printed directory. The app schedules the capture at frame 90, writes it on the next frame and exits at frame 100. Reusing a name replaces the EXR but leaves an existing PPM untouched. Use the new directory each time to avoid mixing two runs.
 
 - `BH_HEADLESS=1` hides the window and fixes the render target at 1200 × 800 regardless of display scaling. Pair it with QA, sequence or benchmark mode so the process exits automatically.
 - `BH_BACKGROUND_QA=1` adds a 100 ms pause per headless QA frame. macOS `taskpolicy -b` lowers the process priority. The renderer still uses the GPU.
 - `BH_QA=1` pins simulation time. Slowing the test does not change the simulated camera path.
 - Unset presence flags such as `BH_HEADLESS` to disable them. Setting them to `0` still enables them.
 
+## Choose an output
+
+| Action | Source and files |
+| --- | --- |
+| **P** or QA | The composited output becomes an 8-bit sRGB PPM. Values above display white clip. The console reports the original peak. |
+| **E** or QA with `BH_EXR=1` | The live accumulation becomes a ZIP-compressed half-float RGB EXR. This omits post-processing, the grid and UI. Diagnostic lenses can put encoded values in this buffer. |
+| **R** or QA with `BH_STILL=1` | A separate adaptive render uses the current projection, 3840 × 2160 by default for perspective and a nominal budget of 256 samples. |
+| **3** or QA with `BH_PANO=1` | A 4096 × 2048 equirectangular render uses a nominal budget of 128. Equirectangular EXRs also get a 16-bit PNG with GPano metadata. |
+| `BH_SEQ=N` | Each frame uses the still renderer and writes `seq_0001.exr` through frame N. Defaults are 1920 × 1080 and 16 nominal samples. |
+
+```mermaid
+flowchart TD
+    Pose["Snapshot scene and camera"] --> Base["Jittered rays and running variance"]
+    Base --> Budget{"Budget left?"}
+    Budget -->|No| Write["Write accumulated EXR"]
+    Budget -->|Yes| Refine["Sample unconverged pixels"]
+    Refine --> Check{"Early stop reached?"}
+    Check -->|Yes| Write
+    Check -->|No| Budget
+```
+
+The still renderer spends up to `max(16, floor(samples / 2))` passes building a variance estimate. The overall ceiling is three times the nominal budget, including those first passes. Every 16 refinement passes the host stops if the average active fraction drops below 0.15%. The printed nominal count does not describe every pixel. Lowering `BH_REFINE_TOL` from its default of 0.015 asks for tighter convergence.
+
+### Export a short orbit
+
+This small example exports three frames to a fresh directory. Sequence mode overrides QA, advances time by 1/60 second per frame and skips the first live frame to initialize the scene. It does not use the background QA sleep. Large sequences can occupy the GPU for an extended period.
+
+```bash
+frames=$(mktemp -d "$PWD/build/orbit.XXXXXX") || exit 1
+echo "$frames"
+BH_HEADLESS=1 BH_SHOT_DIR="$frames" BH_SEQ=3 BH_SEQ_SPP=8 \
+  BH_SEQ_W=512 BH_SEQ_H=288 BH_PATH=1 BH_PATH_PLAY=1 BH_PATH_PERIOD=6 \
+  taskpolicy -b ./build/MetalBlackhole
+```
+
+The orbit advances azimuth. The dolly approaches 2 Schwarzschild radii. The plunge spirals twice toward 1.15 radii. Orbital observer mode can derive the orbit period from the camera velocity. Spherical exports derive height from half the width. Sequence width and perspective height are limited to 256–3840 pixels, with 1–256 nominal samples and 1–10000 frames.
+
 ## Compare rendered images
 
-The suite covers the thin disk, volumetric torus, polarization, time delay, ring order, binary, orbiting observer and infalling observer. Run it on a trusted build first to record machine-local references. **The following command overwrites references** in the selected directory.
+The scene keys are `disk-thin`, `disk-vol`, `pol-wheel`, `timedelay`, `ringorder`, `mp-binary`, `obs-orbit` and `obs-infall`. The `--only` filter matches substrings. For example, `--only obs-` selects both moving observers. Run it on a trusted build first to record machine-local references. **The following command overwrites references** in the selected directory.
 
 ```bash
 BH_BACKGROUND_QA=1 taskpolicy -b scripts/regress.sh --update
@@ -41,7 +79,17 @@ A recording compared with the same build demonstrates repeatability. To detect a
 
 ## Physics and timing
 
-[Physics validation](../README.md#validation) checks the numerical model and probes the built renderer. For performance measurements, run `scripts/benchmark.sh` on an idle Mac with other tests stopped. Each scene runs 150 frames, discards 30 warmup frames and prints a `BENCH` line. Background QA pauses do not apply to benchmarks.
+[Physics validation](../README.md#validation) checks the numerical model and probes the built renderer. For performance measurements, run `scripts/benchmark.sh` on an idle Mac with other tests stopped. The script sets `BH_BENCH=1` and runs six scenes. The host exits after frame 150. It prints `BENCH` at frame 149 using frames 31–149 (119 samples). Times include CPU encoding through GPU completion. Check for all six lines. Background QA pauses do not apply to benchmarks.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| White window or focus changes during testing | Rebuild the executable and set `BH_HEADLESS=1` alongside `BH_QA=1`. QA alone leaves the window visible. |
+| A hidden process keeps running | Headless mode alone has no frame limit. Pair it with QA, sequence or benchmark mode. |
+| Old PPM next to a new EXR | Use a fresh directory. PPM uses exclusive creation. Look for write errors in the console. |
+| Shader compilation at launch | Check for the staged header and shader beside the binary. Fate probes always need them. See [shader selection](ARCHITECTURE.md#shader-selection). |
+| No reference or missing capture | Check the reference directory, scene key, renderer log and write permissions. Use a clean shell without unrelated `BH_*` overrides. |
 
 ## Environment variables
 
@@ -75,4 +123,4 @@ A recording compared with the same build demonstrates repeatability. To detect a
 
 `BH_FATE_DEBUG=1` disables the UI and encodes ray outcomes in RGB. Red gives the fate code divided by four. Values 0, 0.25, 0.5, 0.75 and 1 mean budget exhausted, captured, escaped, disk hit and absorbed, respectively. Green records the first non-finite stage divided by six for Kerr or whirl crossings divided by eight for the binary. Blue flags a non-finite final state.
 
-Mode 2 records fate, step count and minimum radius. Modes 3–9 and A–G expose conserved quantities, step snapshots, wall-zone counts, step scaling and residuals. See the output block in [geodesic.metal](../shaders/geodesic.metal) for the channel encodings. These probes compile the instrumented shader from source.
+Mode 2 records fate, step count and minimum radius. For single-hole probes, modes 3–9 and A–G expose conserved quantities, step snapshots, wall-zone counts, step scaling and residuals. See the output block in [geodesic.metal](../shaders/geodesic.metal) for the channel encodings. These probes compile the instrumented shader from source.

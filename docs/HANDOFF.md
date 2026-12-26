@@ -1,5 +1,17 @@
 # Maintenance handoff
 
+## Current implementation
+
+Start with [the renderer architecture](ARCHITECTURE.md) for the CPU/GPU boundary and solver decisions. The [capture guide](QA.md) covers headless runs and file formats. See [the validation index](VALIDATION.md) for the checks behind the numerical claims.
+
+| Area | Current behavior | Scope |
+| --- | --- | --- |
+| Rendering | Interactive Metal drawable or hidden 1200 × 800 QA target | The interactive framebuffer follows display scaling. Still exports use independent textures. |
+| Physics | Kerr-Newman RK4 with optional analytic disk hits, or static Majumdar-Papapetrou binary | The binary has its own tracer. Orbiting companion stars do not alter the metric. |
+| Sampling | Live temporal history and separate adaptive still accumulation | Nominal export budgets can differ from per-pixel work. |
+| Builds | Offline Metal library with runtime source fallback | Telemetry probes compile the instrumented source. |
+| Verification | 39 numbered groups, including app probes in 31 and 42, plus eight image comparisons | A zero-failure summary can include skipped app checks. |
+
 ## Branch and build verification
 
 On 2026-12-24 UTC, [Metal-Blackhole](https://github.com/mstits/Metal-Blackhole)
@@ -13,9 +25,10 @@ no unmerged local or remote branches. No merge commit was needed.
 
 | Revision | What changed | Verification |
 | --- | --- | --- |
-| `10a6fa0` | Starting revision | The physics suite passed 206 checks across 42 groups. Eight local reference images were recorded before the window changes. |
+| `10a6fa0` | Starting revision | The physics suite passed 206 checks across 39 groups. Eight local reference images were recorded before the window changes. |
 | `b678af9` | Headless runs hide the GLFW window and skip menu bar activation. Optional background QA pauses 100 ms per frame. | All eight scenes matched the earlier captures at zero tolerance. During three spot checks, macOS reported no visible renderer window and the app did not have focus. |
 | `b9a3931` | The shader build retries with the default Metal toolchain. The regression script reports renderer errors and checks reference writes. | The Release build succeeded. The shader library matched the previously verified binary byte for byte. All 2,880,000 thin-disk RGB samples matched. Simulated renderer failure and missing capture both failed the test as expected. With offline tools unavailable, the script removed a stale library and selected runtime compilation. |
+| `3937c27` | Documentation baseline for the architecture audit. | The hidden thin-disk example reproduced both the PPM and EXR byte for byte. The orbit example produced three distinct 512 × 288 EXRs with finite RGB samples. |
 
 The eight scenes covered both disk models, polarization, time delay, ring
 order, the binary and two observer motions. The comparisons used local
@@ -67,18 +80,17 @@ numpy replica before fixing. Loop 22 attacked the 12× frame-time regression
 and found its root cause: an fp32 drift floor colliding with an unachievable
 controller threshold. A review before merge then found two
 more fp32 defects behind speckles, a dark arc and most of the remaining
-slowdown (RENDERING_INVARIANTS.md, section 4 and 8b item 5). Final state: **42
-tests / 206 checks green, thin disk 14 ms/frame at 1200×800** (6.4 ms before
+slowdown (RENDERING_INVARIANTS.md, section 4 and 8b item 5). Final state: **39 groups / 206 checks passed, thin disk 14 ms/frame at 1200×800** (6.4 ms before
 these features).
 
 ## 2. Verification status (as of handoff)
 
 | Gate | Command | Status |
 |---|---|---|
-| Physics suite | `python3 tests/validate_physics.py` | **42 tests / 206 checks, 0 failed** |
-| Golden regression | `bash scripts/regress.sh ./build/MetalBlackhole` | **8/8 byte-exact** against its own recording, three runs |
+| Physics suite | `python3 tests/validate_physics.py` | **39 groups / 206 checks, 0 failed** |
+| Golden regression | `bash scripts/regress.sh ./build/MetalBlackhole` | Eight scenes matched their own recordings in three runs (repeatability) |
 | Benchmark | `bash scripts/benchmark.sh ./build/MetalBlackhole` | thin Kerr 14 ms · Schwarzschild 13 ms · torus 20 ms · MP binary 14 ms · closed-form 11 ms · time-delay 14 ms (1200×800) |
-| QA smoke | `BH_QA=1 BH_SHOT_DIR=/tmp/shots ./build/MetalBlackhole` | f60/f90 stable, captures clean, peak/headroom reported |
+| QA smoke | [Hidden capture recipe](QA.md#capture-a-frame) | f60/f90 stable, captures clean, peak/headroom reported |
 
 Benchmark numbers are quiet-machine numbers; the physics suite running
 concurrently inflates them badly (mp-binary 11 → 20 ms was measured).
@@ -102,9 +114,9 @@ and per-machine reference images.
 |---|---|
 | `shaders/geodesic.metal` (~3200 lines) | The whole GPU physics: Kerr-Newman RK4 tracer with null-constraint monitor + rescue, MP binary tracer (Dormand-Prince 5(4)), polarization transport, observer motion, lenses, per-pixel `shade_pixel()` + thin entry kernel |
 | `src/main.mm` | App, runtime shader compile, camera paths, QA/bench/headless/export env plumbing |
-| `tests/validate_physics.py` | The 42-test fp64 mirror suite. The mirrors (`trace_hmon`, `mp_trace_dp45`, `trace_polar`, …) are the SPEC, not just tests |
+| `tests/validate_physics.py` | Numerical mirrors, single-precision checks and rendered probes |
 | `RENDERING_INVARIANTS.md` | **Read before touching the shader.** Every invariant that was paid for, incl. §8b/§8c field notes |
-| `scripts/regress.sh`, `tests/exr_read.py`, `scripts/benchmark.sh` | Golden-image regression (byte-exact by default), standalone nonstandard-EXR decoder, GPU benchmark |
+| `scripts/regress.sh`, `tests/exr_read.py`, `scripts/benchmark.sh` | Exact decoded sample comparisons, project EXR reader and frame timing |
 
 ## 5. Invariants that must never be broken
 
@@ -119,7 +131,7 @@ Condensed; the full statements and their failure stories live in
    pinned; accumulation and export are pure functions. Any new codegen path
    must be checked for ULP-level divergence (kerr_rk4 vs kerr_rk4_pol was
    caught this way — one codegen, flag-gated arithmetic).
-3. **Pol neutrality**: `BH_POL=1` must render byte-identically to `BH_POL=0`
+3. **Pol neutrality**: `BH_POL=1` must render byte-identically to a run with `BH_POL` unset
    when no polarization is visible. The w-integration rides the same
    integrator with a flag.
 4. **Budget-exhausted rays never paint sky** (both tracers). The undeflected
@@ -130,17 +142,15 @@ Condensed; the full statements and their failure stories live in
    through the BL hats** — never reintroduce `dot(beta_sph, rd_cart)`.
 7. **`atan2(0,0)` returns garbage under relaxed math** — sign-preserving
    clamps where zero arguments are possible.
-8. The mirror tests run in fp64 and verify MATH, not fp32 conditioning or
-   PLUMBING. An expression that cancels in fp32 passes them (TEST 42). Plumbing changes need a
-   plumbing-shaped check (the raw-triple frame bug survived TEST 34 through
-   exactly this hole; the negative control in TEST 34 check 8 is the cure).
+8. Double-precision mirrors can miss single-precision cancellation. Test 42 exercises fp32 explicitly. Check host and shader conventions together, as in the negative control for observer motion in test 34.
 
-## 6. Known limitations (documented, accepted, NOT bugs)
+## 6. Known limitations
 
 - **1px polar streak** (O(a·CAP)) largely fixed by the Loop-7 quadrature;
   sub-pixel band remains for deep dips (θ_min < 1e-4).
-- Runtime shader compile every launch (no offline metal toolchain on the
-  dev machine); offline metallib path exists and is dependency-tracked.
+- The charged disk uses a Kerr ISCO approximation. The host floors the inner edge at 1.2 times the horizon radius.
+- The binary models a static equilibrium. It does not simulate an inspiral.
+- Adaptive stills and live frames use different accumulation paths. Compare like outputs when diagnosing a mismatch.
 
 ## 7. Negative results worth knowing (do not re-try blindly)
 
@@ -153,9 +163,10 @@ Condensed; the full statements and their failure stories live in
   where drift is most dangerous (whirlers, pole), and one "victory" was a
   decode bug counting disk hits as exhausted.
 
-## 8. Suggested next work (for whoever picks this up)
+## 8. Before changing the renderer
 
-- Offline metallib on a machine with full Xcode (removes per-launch compile,
-  unlocks the offline optimizer).
-- Camera-orbit animation in scene time as a product feature (the physics
-  hook exists; Loop 14 made the path coherent with the observer velocity).
+1. Record trusted EXRs on the target machine and keep them separate from the candidate build.
+2. Read the [invariants](../RENDERING_INVARIANTS.md) and [failure history](../MISTAKES.md) for the affected path.
+3. Build Release and run the [physics suite](../README.md#validation). Confirm the app probes ran.
+4. Compare the eight scenes against the saved references. Record the revision, toolchain, scene and sample differences for any intended output change.
+5. Measure performance separately on an idle machine. For UI or packaging changes, check the interactive window and the staged runtime files independently.

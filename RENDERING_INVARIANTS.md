@@ -1,9 +1,6 @@
 # Rendering Invariants & Lessons Learned
 
-Hard-won rules from debugging the geodesic integrator, the temporal pipeline,
-and the coordinate singularities. **Violating any of these will reintroduce
-visual or physics bugs.** Every invariant below is enforced or cross-checked by
-`tests/validate_physics.py` (35 tests) where a test can express it.
+Use this guide when changing the integrators, accumulation or display path. The [architecture diagrams](docs/ARCHITECTURE.md) show where each rule applies. The [validation index](docs/VALIDATION.md) maps the 39 test groups to numerical checks. Window behavior, GPU scheduling and display output also need direct observation.
 
 ---
 
@@ -265,6 +262,8 @@ the render between 1200×800 and 2400×1600 mid-run, invalidating every
 pixel-level regression comparison. Pin `drawableW/H` at engine construction
 and refuse resizes while headless.
 
+Set `GLFW_COCOA_MENUBAR` before GLFW initialization and `GLFW_VISIBLE` before window creation on headless runs. Otherwise repeated tests can bring a blank window to the foreground. `BH_BACKGROUND_QA` pauses the host loop only in headless QA outside benchmark mode. Preserve the fixed simulation interval when throttling.
+
 ### The photon-ring fold is physics, not a seam
 
 A 1–4 px bright line hugging the shadow edge (conspicuous under the checker
@@ -511,8 +510,7 @@ divergence and erases the higher-order photon rings.
 
 ### The path is optional and RK4 remains the reference
 
-Rays that miss the disk, cameras inside the photon shell, jets and glow in
-front of the disk, and the volumetric torus all still use RK4. The measured
+For a single hole, missed disk crossings, unsupported camera positions, active jets, the volumetric torus, polarization and the time-delay lens all require RK4. The measured
 agreement (0.018% of pixels, all anti-aliased category edges) is a live
 cross-validation of both implementations — if it ever widens, one of them has
 regressed.
@@ -739,7 +737,7 @@ the D⁴ factor — chromatic and bolometric are two halves of one law
 hue shift is the right one. For a static camera `D_obs == 1`: the tint is
 `(1,1,1)` exactly (`x/x == 1` in IEEE) and `x·1.0f` is a bit-exact no-op —
 the neutrality discipline of the polarization invariant applies here too:
-`BH_OBSMODE=0` renders must stay byte-identical across observer modes.
+With `BH_OBSMODE=0`, changing `BH_OBSBETA` must leave the static image unchanged.
 (The background assembly itself now sums nebula + stars in fp32 rather
 than fp16 — a strict precision improvement owned by this pass; pre-Loop-8
 captures are superseded at the next reference recording.)
@@ -788,7 +786,7 @@ state-update expression trees compiled to DIFFERENT arithmetic under
 polarization path and the standard path then diverged at the ULP level —
 fates stayed bit-identical, but exit directions diverged enough that the
 aliased corner starfield re-rolled: `BH_POL=1` visibly changed a
-`BH_POL=0` render although the transport is mathematically a pure side
+render with `BH_POL` unset although the transport is mathematically a pure side
 channel. One function = one codegen = bitwise-identical states. Verified:
 TIMEDELAY lens byte-identical with pol on/off; standard-lens EXR capture
 shows 0 differing pixels.
@@ -804,8 +802,10 @@ playing (the path block runs AFTER the input callbacks and overrides them
 deliberately). `BH_SEQ` rides the live loop — which keeps the uniform
 buffers fresh (N-body, path pose, exposure) — but exports through the
 STILL pipeline (private textures, Halton jitter indexed by sample number,
-fresh accumulation), so an exported frame's sample count is exactly
-`BH_SEQ_SPP` regardless of the live pipeline's history state. Filenames:
+fresh accumulation). `BH_SEQ_SPP` sets the nominal budget. The adaptive
+loop can spend up to three times that budget and stop early when few
+pixels remain active. See [the sampling loop](docs/QA.md#choose-an-output).
+Filenames:
 `exrNameOverride` (SEQ's `seq_%04d.exr`) takes precedence, then `BH_STAMP`
 (regression keys), then the legacy pid-based name — never let a capture
 name depend on the pid when determinism is the point. `BH_SEQ` and
@@ -1019,30 +1019,21 @@ The metallib + fallback-copy commands use `add_custom_command(OUTPUT … DEPENDS
 shaders/geodesic.metal include/ShaderCommon.h …)`. POST_BUILD commands only run
 on relink, which silently serves stale shaders after `make`.
 
+The build script probes the SDK-specific invocation and then the default
+toolchain. Keep compiler and linker selection together. A failed capability
+probe may select runtime compilation. Errors compiling the actual shader
+must fail the build. Fate diagnostics require the staged sources even with
+a valid library present.
+
 ---
 
 ## 8. Diagnostic Tools
 
-- **P key**: capture the framebuffer (PPM, `O_CREAT|O_EXCL|O_NOFOLLOW`).
-- **QA harness**: `BH_QA=1` renders 100 frames with input ignored, captures
-  frame 90, exits at 100. `BH_ELEV/BH_AZIM/BH_SPIN/BH_CHARGE/BH_LENS/
-  BH_BEAMING/BH_OVERLAYS/BH_SHOT_DIR` select the scenario — the basis for
-  reproducible visual regression captures. The capture frame is movable with
-  `BH_FATE_FRAME`.
-- **Fate probe**: `BH_FATE_DEBUG=1` replaces the image with a diagnostic
-  encoding (R = ray fate/4, G = first non-finite stage/6, B = final
-  non-finite), suppresses the UI, forces replace-mode blending and unit
-  exposure, and makes the post pass a passthrough — so a PPM of that mode can
-  be decoded byte-for-byte to classify every pixel's fate and NaN stage.
-- **PPM → PNG**: `sips -s format png file.ppm --out file.png`
-- **Benchmark harness**: `BH_BENCH=1` (or `scripts/benchmark.sh`) serializes
-  each frame's command buffer and reports mean/p50/p90 GPU execution time —
-  the honest cost of the physics, independent of vsync. `BENCH` lines are
-  machine-parseable so claims in the README stay reproducible.
-- **Physics suite**: `python3 tests/validate_physics.py` (35 tests, fp64 mirror
-  of the shader integrator — including a leg at the exact shipped GPU step
-  constants, a through-the-pole continuation test, and an MP certification at
-  the exact shipped constants).
+- **Captures.** PPM uses exclusive creation and displays the composited result in SDR. The EXR writer can truncate an existing file and stores pre-display half-float RGB. Use a fresh output directory.
+- **QA.** `BH_HEADLESS=1 BH_QA=1` runs 100 frames offscreen. The default request at frame 90 writes frame 91. `BH_FATE_FRAME` selects the request frame.
+- **Fate probes.** `BH_FATE_DEBUG=1` suppresses the UI and forces replacement. Read the [diagnostic channels](docs/QA.md#ray-diagnostics) from EXR for exact values. The SDR screenshot applies a transfer function.
+- **Performance.** The [benchmark script](scripts/benchmark.sh) reports CPU encode through GPU completion. Use the reported frame count and check all six scene labels.
+- **Validation.** Run [the physics and image checks](docs/VALIDATION.md) separately from timing. IDs 28–30 are unused. Check for skipped GPU probes.
 - **Reading EXR files**: the writer uses ZIP compression, whose chunk payload
   is predictor-encoded — undo the delta predictor (`d[i] += d[i-1] - 128`,
   byte-wrapped) FIRST, then de-interleave even/odd bytes (first half = even).

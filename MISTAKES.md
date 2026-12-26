@@ -1,8 +1,20 @@
-# Mistakes
+# Failure history
 
-Evidence log, newest first. Each entry records what happened, the root cause,
-the consequence and the prevention. The bracketed tag names the root-cause
-family.
+Use these incidents alongside the [renderer invariants](RENDERING_INVARIANTS.md) and [verification history](docs/HANDOFF.md). The newest entries appear first.
+
+## Documentation audit [coverage] Counts and output contracts drifted
+
+The highest test ID, 42, was reported as the number of groups. The script skips IDs 28–30. Its log shows 39 groups and 206 passing checks. Count emitted headings separately from assertions. Check for skipped app probes.
+
+The output guide also treated PPM and EXR writes alike. PPM refuses a duplicate name while EXR can replace it. Use a [fresh capture directory](docs/QA.md#capture-a-frame) so a repeated run cannot pair a stale preview with a new EXR.
+
+## b9a3931 [build] A usable Metal compiler was skipped
+
+The SDK-specific probe failed on a Mac where the default toolchain worked. The build selected runtime compilation unnecessarily. Retrying the default invocation produced a library identical to the verified manual build. Test both successful compilation and removal of a stale library when tools are unavailable.
+
+## b678af9 [windowing] Offscreen tests opened blank windows
+
+The app created a visible GLFW window before reading `BH_HEADLESS`. Each test launched a new process and rendered into a private texture, leaving its window blank. Move headless setup ahead of initialization and window creation. During a test, check that the renderer stays inactive and has no visible window. A correct EXR alone cannot prove that.
 
 ## 2026-12-19 [identity] Squash merge recorded the wrong author email
 
